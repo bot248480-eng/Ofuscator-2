@@ -1,0 +1,1494 @@
+repeat task.wait() until game:IsLoaded()
+
+-- ═══════════════════════════════════════════════════════════════
+--  OBSIDIAN DNS · V1 (DESIRE exact) + V2 (VANTA exact)
+--  EVENT: kids[807] · COMPATIBLE: PC + PHONE + TABLET
+--  PAYLOADS: multicapa fallback para móvil
+-- ═══════════════════════════════════════════════════════════════
+
+local Players           = game:GetService("Players")
+local TweenService      = game:GetService("TweenService")
+local UserInputService  = game:GetService("UserInputService")
+local RunService        = game:GetService("RunService")
+local HttpService       = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui           = game:GetService("CoreGui")
+local Workspace         = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+pcall(function()
+    local old = CoreGui:FindFirstChild("ObsidianDNS")
+    if old then old:Destroy() end
+end)
+pcall(function()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        local old2 = pg:FindFirstChild("ObsidianDNS")
+        if old2 then old2:Destroy() end
+    end
+end)
+
+pcall(function()
+    game:GetService("NetworkClient"):SetOutgoingKBPSLimit(math.huge)
+end)
+
+-- ─── CONFIG ───
+local CONFIG_FOLDER = "ObsidianDNS"
+local CONFIG_FILE   = CONFIG_FOLDER .. "/config.json"
+local GEN_KEY       = "ObsidianDNSConfig"
+
+local config = {
+    Mode          = "V1",
+    V1Power       = isMobile and 2000000 or 4200000,
+    V1Delay       = isMobile and 0.22 or 0.18,
+    V1CarryPower  = 3150000,
+    V1CarryDelay  = 0.09,
+    V1Streamer    = false,
+    V1Carry       = false,
+    Intensity     = isMobile and 5000 or 8000,
+    Keybind       = "T",
+    CFrameStuds   = 2,
+    CFrameDelay   = 0.18,
+    CFrameEnabled = true,
+    CustomCFrame  = false,
+    CustomStuns   = 2,
+    CustomDelay   = 0.18,
+    StreamerMode  = false,
+    AutoMode      = false,
+    MainLocked    = false,
+    MainX         = nil,
+    MainY         = nil,
+    Theme         = "Negro",
+    Tab           = "Controls",
+    Expanded      = false,
+    Scale         = isMobile and 1.15 or 1.0,
+}
+
+local function envStore()
+    local ok, g = pcall(function() return getgenv() end)
+    if ok and type(g) == "table" then return g end
+    return _G
+end
+
+local function encodeConfig()
+    local ok, s = pcall(function() return HttpService:JSONEncode(config) end)
+    if ok and type(s) == "string" then return s end
+    return nil
+end
+
+local function writeStore()
+    local raw = encodeConfig()
+    if not raw then return end
+    pcall(function() envStore()[GEN_KEY] = raw end)
+    pcall(function()
+        if type(writefile) == "function" then
+            if type(makefolder) == "function" then pcall(makefolder, CONFIG_FOLDER) end
+            writefile(CONFIG_FILE, raw)
+        end
+    end)
+end
+
+local function readStore()
+    local raw = nil
+    pcall(function()
+        if type(isfile) == "function" and type(readfile) == "function" then
+            if isfile(CONFIG_FILE) then raw = readfile(CONFIG_FILE) end
+        end
+    end)
+    if type(raw) ~= "string" or raw == "" then
+        pcall(function()
+            local v = envStore()[GEN_KEY]
+            if type(v) == "string" then raw = v end
+        end)
+    end
+    if type(raw) ~= "string" or raw == "" then return nil end
+    local ok, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if ok and type(data) == "table" then return data end
+    return nil
+end
+
+local function saveConfig() writeStore() end
+
+local function loadConfig()
+    local data = readStore()
+    if not data then return end
+    for k, v in pairs(data) do
+        if config[k] == nil then
+            if type(v) == "number" or type(v) == "string" or type(v) == "boolean" then config[k] = v end
+        elseif type(v) == type(config[k]) then
+            config[k] = v
+        end
+    end
+end
+loadConfig()
+config.StreamerMode = false
+
+if config.Mode ~= "V1" and config.Mode ~= "V2" then config.Mode = "V1" end
+config.V1Power      = math.clamp(math.floor(tonumber(config.V1Power) or 4200000), 100000, 50000000)
+config.V1Delay      = math.clamp(tonumber(config.V1Delay) or 0.18, 0.01, 10)
+config.V1CarryPower = math.clamp(math.floor(tonumber(config.V1CarryPower) or 3150000), 100000, 50000000)
+config.V1CarryDelay = math.clamp(tonumber(config.V1CarryDelay) or 0.09, 0.01, 10)
+config.Intensity    = math.clamp(math.floor(tonumber(config.Intensity) or 8000), 1, 1000000)
+config.CFrameStuds  = math.max(1, tonumber(config.CFrameStuds) or 2)
+config.CFrameDelay  = math.max(0, tonumber(config.CFrameDelay) or 0.18)
+config.CustomStuns  = math.max(1, tonumber(config.CustomStuns) or 2)
+config.CustomDelay  = math.max(0, tonumber(config.CustomDelay) or 0.18)
+config.Scale        = math.clamp(tonumber(config.Scale) or (isMobile and 1.15 or 1.0), 0.5, 2.0)
+if config.MainX then config.MainX = tonumber(config.MainX) end
+if config.MainY then config.MainY = tonumber(config.MainY) end
+if config.Tab ~= "Controls" and config.Tab ~= "Backgrounds" then config.Tab = "Controls" end
+
+local MASK = "••••"
+
+local function parseV1Power(text)
+    text = tostring(text):lower():gsub("%s", ""):gsub(",", ""):gsub("m", "")
+    local n = tonumber(text)
+    if not n then return nil end
+    if n < 1000 then n = n * 1000000 end
+    return math.clamp(math.floor(n), 100000, 50000000)
+end
+
+local function formatV1Power(n)
+    local m = n / 1000000
+    if m == math.floor(m) then return math.floor(m) .. "M" end
+    return string.format("%.1fM", m)
+end
+
+local state = {
+    theme = config.Theme or "Negro", enabled = false,
+    cframe = config.CFrameEnabled or false, customCFrame = config.CustomCFrame or false,
+    locked = config.MainLocked or false, expanded = config.Expanded or false,
+    capturingKey = false,
+    key = (function()
+        local ok, kc = pcall(function() return Enum.KeyCode[config.Keybind] end)
+        return (ok and typeof(kc) == "EnumItem") and kc or Enum.KeyCode.T
+    end)(),
+    tab = config.Tab or "Controls",
+    stuns = tostring(config.CustomStuns), delay = tostring(config.CustomDelay),
+}
+if state.customCFrame then config.CFrameStuds = config.CustomStuns; config.CFrameDelay = config.CustomDelay end
+
+local lagging, lagThread, onCarry = false, nil, false
+local v2PowerBox, updateMainState, refreshValueBoxes, cframeRefresh = nil, nil, nil, nil
+
+-- ═══ ANTI-KICK ═══
+local antiKickEnabled = true
+local function setupAntiKick() pcall(function() LocalPlayer.Kick = function() end end) end
+setupAntiKick()
+task.spawn(function() while antiKickEnabled do task.wait(2); setupAntiKick() end end)
+task.spawn(function()
+    while antiKickEnabled do
+        task.wait(2)
+        pcall(function()
+            for _, k in ipairs(ReplicatedStorage:GetDescendants()) do
+                if k:IsA("RemoteEvent") then
+                    local n = k.Name:lower()
+                    if n:find("kick") or n:find("ban") or n:find("disconnect") then
+                        if not k:GetAttribute("AntiKickBlocked") then
+                            k:SetAttribute("AntiKickBlocked", true)
+                            pcall(function() k.FireServer = function() end end)
+                        end
+                    end
+                end
+            end
+        end)
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════
+--  EVENT · kids[807] · WaitForChild en ambos niveles
+-- ═══════════════════════════════════════════════════════════════
+local EventV1 = nil
+local function resolveEventV1()
+    if EventV1 and EventV1.Parent then return EventV1 end
+    EventV1 = nil
+    local result = nil
+    pcall(function()
+        local pkgs = ReplicatedStorage:WaitForChild("Packages", 5)
+        if pkgs then
+            local net = pkgs:WaitForChild("Net", 5)
+            if net then
+                local kids = net:GetChildren()
+                result = kids[807]
+            end
+        end
+    end)
+    EventV1 = result
+    return EventV1
+end
+task.spawn(function() for _ = 1, 240 do if resolveEventV1() then return end; task.wait(0.5) end end)
+
+local EventV2 = nil
+do
+    local result = nil
+    pcall(function()
+        local pkgs = ReplicatedStorage:WaitForChild("Packages", 5)
+        if pkgs then
+            local net = pkgs:WaitForChild("Net", 5)
+            if net then
+                local kids = net:GetChildren()
+                result = kids[807]
+                if not result then
+                    for _, k in ipairs(kids) do if k:IsA("RemoteEvent") then result = k; break end end
+                end
+            end
+        end
+    end)
+    if not result then
+        pcall(function()
+            for _, k in ipairs(ReplicatedStorage:GetDescendants()) do
+                if k:IsA("RemoteEvent") and (k.Name:lower():find("net") or k.Name:lower():find("event") or k.Name:lower():find("packet")) then
+                    result = k; break
+                end
+            end
+        end)
+    end
+    if not result then
+        pcall(function()
+            for _, k in ipairs(ReplicatedStorage:GetDescendants()) do
+                if k:IsA("RemoteEvent") then result = k; break end
+            end
+        end)
+    end
+    EventV2 = result
+end
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if not EventV2 or not EventV2.Parent then
+            EventV2 = nil
+            local result = nil
+            pcall(function()
+                local pkgs = ReplicatedStorage:WaitForChild("Packages", 5)
+                if pkgs then
+                    local net = pkgs:WaitForChild("Net", 5)
+                    if net then result = net:GetChildren()[807] end
+                end
+            end)
+            EventV2 = result
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════
+--  CFRAME WALK · V2 exact · funciona en móvil (MoveDirection)
+-- ═══════════════════════════════════════════════════════════════
+local cframeConn, lastWalkTime, lastBrainrot, lastRoundCheck = nil, 0, nil, 0
+
+local function isBrainrotPart(obj)
+    if not obj:IsA("BasePart") then return false end
+    local name = obj.Name:lower()
+    local parentName = obj.Parent and obj.Parent.Name:lower() or ""
+    return name:find("brainrot") or parentName:find("brainrot")
+        or name:find("toilet") or parentName:find("toilet")
+        or name:find("skibidi") or parentName:find("skibidi")
+end
+
+local function getCarriedBrainrot(hrp)
+    local best, bestDist = nil, 30
+    pcall(function()
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if isBrainrotPart(obj) and obj ~= hrp and not obj.Anchored then
+                local d = (obj.Position - hrp.Position).Magnitude
+                if d < bestDist then best, bestDist = obj, d end
+            end
+        end
+    end)
+    return best
+end
+
+local function moveBrainrotSmooth(brain, flat, studs)
+    if not brain or brain.Anchored then return false end
+    local ok = pcall(function()
+        if brain.CanSetNetworkOwnership and brain:CanSetNetworkOwnership() then
+            brain:SetNetworkOwner(LocalPlayer)
+        end
+        local targetPos = brain.Position + flat * studs
+        brain.CFrame = CFrame.new(targetPos, targetPos + brain.CFrame.LookVector)
+        brain.AssemblyLinearVelocity = flat * (studs / math.max(config.CFrameDelay, 0.01))
+    end)
+    return ok
+end
+
+local function startCFrameWalk()
+    if cframeConn then return end
+    cframeConn = RunService.RenderStepped:Connect(function()
+        local char = LocalPlayer.Character
+        if not char then return end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hum or not hrp then return end
+        local mv = hum.MoveDirection
+        if mv.Magnitude <= 0.05 then return end
+        local now = os.clock()
+        if now - lastWalkTime < config.CFrameDelay then return end
+        lastWalkTime = now
+        local dir = mv.Unit
+        local flat = Vector3.new(dir.X, 0, dir.Z)
+        if flat.Magnitude > 0.01 then flat = flat.Unit else flat = dir end
+        if now - lastRoundCheck > 0.1 then
+            lastRoundCheck = now
+            local currentBrain = getCarriedBrainrot(hrp)
+            if currentBrain ~= lastBrainrot then
+                lastBrainrot = currentBrain
+                lastWalkTime = 0
+                pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+            end
+        end
+        local brain = getCarriedBrainrot(hrp)
+        if brain then moveBrainrotSmooth(brain, flat, config.CFrameStuds) end
+        local newPos = hrp.Position + flat * config.CFrameStuds
+        pcall(function() hrp.CFrame = CFrame.new(newPos, newPos + hrp.CFrame.LookVector) end)
+        pcall(function()
+            local targetVel = flat * (config.CFrameStuds / math.max(config.CFrameDelay, 0.01))
+            if hrp.AssemblyLinearVelocity.Magnitude < targetVel.Magnitude then
+                hrp.AssemblyLinearVelocity = targetVel * 0.5
+            end
+        end)
+    end)
+end
+
+local function stopCFrameWalk()
+    if cframeConn then pcall(function() cframeConn:Disconnect() end); cframeConn = nil end
+    lastWalkTime = 0; lastBrainrot = nil; lastRoundCheck = 0
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp then pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end) end
+end
+
+local function paintWalk() if cframeRefresh then cframeRefresh() end end
+local function applyWalkState()
+    paintWalk()
+    if config.CFrameEnabled and lagging then startCFrameWalk() else stopCFrameWalk() end
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+    lastWalkTime = 0; lastBrainrot = nil; lastRoundCheck = 0
+    if cframeConn then pcall(function() cframeConn:Disconnect() end); cframeConn = nil end
+    task.wait(0.2)
+    if config.CFrameEnabled and lagging then startCFrameWalk() end
+end)
+
+task.spawn(function()
+    Workspace.DescendantAdded:Connect(function(obj)
+        if isBrainrotPart(obj) then lastBrainrot = nil; lastRoundCheck = 0 end
+    end)
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(0.3)
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp and lagging then
+            local brain = getCarriedBrainrot(hrp)
+            if brain ~= lastBrainrot then
+                lastBrainrot = brain; lastWalkTime = 0
+                pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+            end
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════
+--  PAYLOADS · MULTICAPA FALLBACK PARA MÓVIL
+--  V1: buffer → string.rep → table
+--  V2: table.create → manual loop → table
+-- ═══════════════════════════════════════════════════════════════
+
+-- Detectar qué métodos de payload existen en este executor
+local hasBuffer = false
+pcall(function()
+    if type(buffer) == "table" and type(buffer.create) == "function" then
+        local test = buffer.create(1)
+        if test then hasBuffer = true end
+    end
+end)
+
+local hasTableCreate = false
+pcall(function()
+    if type(table.create) == "function" then
+        local test = table.create(2, function() end)
+        if test and #test >= 2 then hasTableCreate = true end
+    end
+end)
+
+-- V1 payload: buffer → string.rep → tabla de bytes
+local v1PayloadCache, v1PayloadKey = nil, nil
+local V1_MAX_STR = isMobile and 800000 or 2000000
+
+local function buildPayload(n)
+    local key = tostring(n)
+    if v1PayloadCache and v1PayloadKey == key then return v1PayloadCache end
+
+    -- CAPA 1: buffer.create (PC executors modernos)
+    if hasBuffer then
+        local ok, b = pcall(function() return buffer.create(n) end)
+        if ok and b then
+            v1PayloadCache, v1PayloadKey = b, key
+            return b
+        end
+    end
+
+    -- CAPA 2: string.rep con tamaño limitado
+    local repSize = math.min(n, V1_MAX_STR)
+    local ok2, s2 = pcall(function() return string.rep("\0", repSize) end)
+    if ok2 and s2 and #s2 > 0 then
+        v1PayloadCache, v1PayloadKey = s2, key
+        return s2
+    end
+
+    -- CAPA 3: string.rep reducido para memorias limitadas
+    local ok3, s3 = pcall(function() return string.rep("\0", math.min(repSize, 100000)) end)
+    if ok3 and s3 then
+        v1PayloadCache, v1PayloadKey = s3, key
+        return s3
+    end
+
+    -- CAPA 4: tabla como último recurso
+    local t = {}
+    for i = 1, math.min(n, 50000) do t[i] = 0 end
+    v1PayloadCache, v1PayloadKey = t, key
+    return t
+end
+
+-- V2 payload: table.create → manual loop → tabla simple
+local payloadCache = {}
+local V2_MAX_TABLE = isMobile and 30000 or 100000
+
+local function getPayload(n)
+    local p = payloadCache[n]
+    if p then return p end
+
+    -- CAPA 1: table.create(n, fn) si existe
+    if hasTableCreate then
+        local ok, t = pcall(function() return table.create(n, function() end) end)
+        if ok and t then
+            payloadCache[n] = t
+            return t
+        end
+    end
+
+    -- CAPA 2: manual loop con tamaño seguro para móvil
+    local safeN = math.min(n, V2_MAX_TABLE)
+    local t2 = {}
+    local fn = function() end
+    local okBuild = pcall(function()
+        for i = 1, safeN do t2[i] = fn end
+    end)
+    if okBuild and t2[1] then
+        payloadCache[n] = t2
+        return t2
+    end
+
+    -- CAPA 3: tabla mínima
+    local t3 = { fn, fn, fn, fn, fn }
+    payloadCache[n] = t3
+    return t3
+end
+
+-- ═══ V1 CARRY ═══
+local function isStealing()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    for _, obj in ipairs({ LocalPlayer, char }) do
+        local a = obj:GetAttribute("Stealing") or obj:GetAttribute("IsStealing")
+            or obj:GetAttribute("Carrying") or obj:GetAttribute("HoldingBrainrot")
+        if a == true or (type(a) == "string" and a ~= "") then return true end
+    end
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Tool") then
+            local n = string.lower(child.Name)
+            if n:find("brainrot") or child:GetAttribute("Brainrot") ~= nil then return true end
+        end
+    end
+    return false
+end
+
+RunService.Heartbeat:Connect(function()
+    if not config.V1Carry then onCarry = false; return end
+    local holding = isStealing()
+    if holding and not onCarry then onCarry = true; v1PayloadCache = nil
+    elseif not holding and onCarry then onCarry = false; v1PayloadCache = nil end
+end)
+
+-- ═══ V2 INTENSITY ═══
+local lagMode = "SAFE"
+local function clampIntensity(v) v = tonumber(v); if not v then return config.Intensity end; return math.clamp(math.floor(v), 1, 1000000) end
+local function setIntensity(v)
+    config.Intensity = clampIntensity(v)
+    if config.StreamerMode and v2PowerBox and not v2PowerBox:IsFocused() then
+        v2PowerBox.Text = "---"
+    elseif v2PowerBox then
+        v2PowerBox.Text = tostring(config.Intensity)
+    end
+end
+local function computeAutoIntensity()
+    local ping = 0
+    pcall(function() ping = LocalPlayer:GetNetworkPing() * 1000 end)
+    if ping < 100 then lagMode = "BOOST"; return 25000
+    elseif ping < 150 then lagMode = "BOOST"; return 18000
+    elseif ping < 220 then lagMode = "SAFE"; return 6000
+    else lagMode = "SAFE"; return 3000 end
+end
+
+-- ═══════════════════════════════════════════════════════════════
+--  UI · OBSIDIAN · MOBILE-COMPATIBLE
+-- ═══════════════════════════════════════════════════════════════
+local Themes = {
+    Rojo   = { Base=Color3.fromRGB(30,12,23),    Panel=Color3.fromRGB(42,17,34),    PanelAlt=Color3.fromRGB(62,23,48),    Accent=Color3.fromRGB(255,65,104),   Border=Color3.fromRGB(176,54,87),    Text=Color3.fromRGB(255,245,249),  Muted=Color3.fromRGB(205,166,183) },
+    Azul   = { Base=Color3.fromRGB(10,19,36),    Panel=Color3.fromRGB(17,31,53),    PanelAlt=Color3.fromRGB(25,48,77),    Accent=Color3.fromRGB(74,164,255),   Border=Color3.fromRGB(59,119,190),   Text=Color3.fromRGB(242,248,255),  Muted=Color3.fromRGB(164,192,221) },
+    Blanco = { Base=Color3.fromRGB(249,250,252), Panel=Color3.fromRGB(241,243,246), PanelAlt=Color3.fromRGB(226,230,235), Accent=Color3.fromRGB(112,120,132),  Border=Color3.fromRGB(184,190,199),  Text=Color3.fromRGB(34,38,44),    Muted=Color3.fromRGB(105,113,124) },
+    Negro  = { Base=Color3.fromRGB(4,5,7),       Panel=Color3.fromRGB(12,13,16),    PanelAlt=Color3.fromRGB(23,24,28),    Accent=Color3.fromRGB(205,210,218),  Border=Color3.fromRGB(76,81,90),     Text=Color3.fromRGB(247,248,250), Muted=Color3.fromRGB(153,159,169) },
+    Rosa   = { Base=Color3.fromRGB(29,11,32),    Panel=Color3.fromRGB(46,18,50),    PanelAlt=Color3.fromRGB(67,25,72),    Accent=Color3.fromRGB(255,116,218),  Border=Color3.fromRGB(168,74,155),   Text=Color3.fromRGB(255,244,254), Muted=Color3.fromRGB(211,164,205) },
+}
+local BackgroundUrls = {
+    Rojo   = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4695.jpeg",
+    Azul   = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4696.jpeg",
+    Blanco = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4697.jpeg",
+    Negro  = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4699.jpeg",
+    Rosa   = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4700.jpeg",
+}
+local AssetIds = { Rojo="", Azul="", Blanco="", Negro="", Rosa="" }
+local function colors() return Themes[state.theme] end
+
+local function create(className, props, parent)
+    local object = Instance.new(className)
+    for k, v in pairs(props or {}) do object[k] = v end
+    if parent then object.Parent = parent end
+    return object
+end
+local function corner(parent, radius) return create("UICorner", { CornerRadius = UDim.new(0, radius or 12) }, parent) end
+local function stroke(parent, color, thickness, transparency)
+    return create("UIStroke", { Color = color, Thickness = thickness or 1, Transparency = transparency or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, parent)
+end
+local function tween(obj, duration, props)
+    TweenService:Create(obj, TweenInfo.new(duration, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), props):Play()
+end
+
+local themeBindings = {}
+local function bindTheme(obj, property, colorName) table.insert(themeBindings, { object = obj, property = property, colorName = colorName }) end
+
+local function label(parent, text, position, size, textSize, font, align)
+    local o = create("TextLabel", {
+        BackgroundTransparency = 1, Position = position, Size = size,
+        Text = text, TextColor3 = colors().Text, TextSize = textSize or 10,
+        Font = font or Enum.Font.Gotham,
+        TextXAlignment = align or Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 20, Active = false,
+    }, parent)
+    bindTheme(o, "TextColor3", "Text")
+    return o
+end
+
+local function button(parent, text, position, size, accent)
+    local o = create("TextButton", {
+        Position = position, Size = size,
+        BackgroundColor3 = accent and colors().Accent or colors().PanelAlt,
+        BackgroundTransparency = accent and 0.12 or 0.28,
+        BorderSizePixel = 0, AutoButtonColor = true, Active = true, Selectable = true,
+        Text = text, TextColor3 = colors().Text, TextSize = 10,
+        Font = Enum.Font.GothamBold, ZIndex = 20,
+    }, parent)
+    corner(o, 9)
+    local edge = stroke(o, colors().Border, 1, 0.32)
+    bindTheme(o, "TextColor3", "Text")
+    bindTheme(o, "BackgroundColor3", accent and "Accent" or "PanelAlt")
+    bindTheme(edge, "Color", "Border")
+    return o
+end
+
+local BTN_SZ = isMobile and 38 or 30
+local ROW_H = isMobile and 40 or 33
+local INPUT_H = isMobile and 30 or 22
+local SWITCH_W = isMobile and 56 or 49
+local SWITCH_H = isMobile and 28 or 20
+local BASE_W = 280
+local BASE_H = 94
+local SCROLL_H = 155
+local MENU_TABS_H = 44
+local MENU_PAD = 7
+local MENU_H = MENU_TABS_H + SCROLL_H + MENU_PAD
+local MAIN_EXPANDED_H = BASE_H + MENU_H + 9
+
+local screen = Instance.new("ScreenGui")
+screen.Name = "ObsidianDNS"
+screen.ResetOnSpawn = false
+screen.IgnoreGuiInset = true
+screen.DisplayOrder = 999
+screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+if not pcall(function() screen.Parent = CoreGui end) then
+    screen.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function visualW() return BASE_W * config.Scale end
+local function visualH() return (state.expanded and MAIN_EXPANDED_H or BASE_H) * config.Scale end
+
+local function centerPos()
+    local cam = Workspace.CurrentCamera
+    local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    return UDim2.fromOffset(math.max(0, (vs.X - visualW()) / 2), math.max(0, (vs.Y - visualH()) / 2))
+end
+
+local wrapper = create("Frame", {
+    Name = "Wrapper",
+    Position = (config.MainX and config.MainY) and UDim2.fromOffset(config.MainX, config.MainY) or centerPos(),
+    Size = UDim2.fromOffset(visualW(), visualH()),
+    BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = false, ZIndex = 1, Active = true,
+}, screen)
+
+local uiScale = create("UIScale", { Scale = config.Scale }, wrapper)
+
+local main = create("Frame", {
+    Name = "Main", Position = UDim2.fromOffset(0, 0),
+    Size = UDim2.fromOffset(BASE_W, BASE_H),
+    BackgroundColor3 = colors().Base, BackgroundTransparency = 0.10,
+    BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 1, Active = true,
+}, wrapper)
+corner(main, 16)
+local mainStroke = stroke(main, colors().Accent, 1.4, 0.12)
+bindTheme(main, "BackgroundColor3", "Base")
+bindTheme(mainStroke, "Color", "Accent")
+
+local backgroundImage = create("ImageLabel", {
+    Name = "FullBackground", Size = UDim2.fromScale(1, 1),
+    BackgroundColor3 = colors().Base, Image = "", ImageTransparency = 0.02,
+    ScaleType = Enum.ScaleType.Crop, ZIndex = 2,
+}, main)
+corner(backgroundImage, 15)
+bindTheme(backgroundImage, "BackgroundColor3", "Base")
+
+local tint = create("Frame", {
+    Name = "SoftTint", Size = UDim2.fromScale(1, 1),
+    BackgroundColor3 = colors().Base, BackgroundTransparency = 0.88,
+    BorderSizePixel = 0, ZIndex = 3,
+}, main)
+corner(tint, 15)
+bindTheme(tint, "BackgroundColor3", "Base")
+
+local sheen = create("Frame", {
+    Position = UDim2.fromOffset(1, 1), Size = UDim2.new(1, -2, 0, 36),
+    BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.94,
+    BorderSizePixel = 0, ZIndex = 4,
+}, main)
+corner(sheen, 15)
+
+local particleLayer = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 5 }, main)
+local particles = {}
+for i = 1, 18 do
+    local d = math.random(2, 4)
+    local p = create("Frame", {
+        Size = UDim2.fromOffset(d, d), Position = UDim2.new(math.random(), 0, math.random(), 0),
+        BackgroundColor3 = colors().Accent, BackgroundTransparency = 0.70, BorderSizePixel = 0, ZIndex = 5,
+    }, particleLayer)
+    corner(p, 100)
+    table.insert(particles, p)
+    task.spawn(function()
+        task.wait(i * 0.18)
+        while p.Parent do
+            local dur = math.random(9, 14)
+            local sx = math.random(5, 95) / 100
+            local ex = math.clamp(sx + math.random(-8, 8) / 100, 0.03, 0.97)
+            p.Position = UDim2.new(sx, 0, 1.08, 0)
+            p.BackgroundTransparency = 1
+            tween(p, 1.1, { BackgroundTransparency = 0.30 })
+            tween(p, dur, { Position = UDim2.new(ex, 0, -0.12, 0) })
+            task.delay(math.max(0.8, dur - 1.4), function() if p.Parent then tween(p, 1.4, { BackgroundTransparency = 1 }) end end)
+            task.wait(dur + 0.15)
+        end
+    end)
+end
+
+-- ─── HEADER ───
+local header = create("Frame", { Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, ZIndex = 10, Active = true }, main)
+
+local dragHandle = create("TextButton", {
+    Position = UDim2.fromOffset(10, 3), Size = UDim2.fromOffset(110, 36),
+    BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Active = true, ZIndex = 21,
+}, header)
+
+local title = label(dragHandle, "OBSIDIAN", UDim2.fromOffset(0, 0), UDim2.new(1, 0, 0, 20), 15, Enum.Font.GothamBold)
+title.TextStrokeTransparency = 0.82
+local subtitle = label(dragHandle, "DNS V1", UDim2.fromOffset(1, 19), UDim2.new(1, 0, 0, 12), 7, Enum.Font.GothamBold)
+subtitle.TextTransparency = 0.05
+
+local modeButton = button(header, config.Mode, UDim2.new(1, -(BTN_SZ*4+16), 0.5, -BTN_SZ/2), UDim2.fromOffset(BTN_SZ, BTN_SZ), true)
+modeButton.TextSize = 9
+local keyButton = button(header, isMobile and "TOUCH" or state.key.Name, UDim2.new(1, -(BTN_SZ*3+12), 0.5, -BTN_SZ/2), UDim2.fromOffset(BTN_SZ, BTN_SZ), false)
+keyButton.TextSize = isMobile and 7 or 9
+local lockButton = button(header, state.locked and "🔒" or "🔓", UDim2.new(1, -(BTN_SZ*2+8), 0.5, -BTN_SZ/2), UDim2.fromOffset(BTN_SZ, BTN_SZ), false)
+lockButton.TextSize = isMobile and 14 or 12
+local expandButton = button(header, "+", UDim2.new(1, -(BTN_SZ+4), 0.5, -BTN_SZ/2), UDim2.fromOffset(BTN_SZ, BTN_SZ), false)
+expandButton.TextSize = 16
+
+-- ─── MENU ───
+local menu = create("Frame", {
+    Name = "ExpandedMenu", Position = UDim2.fromOffset(10, 94), Size = UDim2.new(1, -20, 0, 0),
+    BackgroundColor3 = colors().Panel, BackgroundTransparency = 0.52, BorderSizePixel = 0, Visible = false, ZIndex = 12,
+}, main)
+corner(menu, 13)
+local menuStroke = stroke(menu, colors().Border, 1, 0.30)
+bindTheme(menu, "BackgroundColor3", "Panel")
+bindTheme(menuStroke, "Color", "Border")
+
+local controlsTab = button(menu, "CONTROLS", UDim2.fromOffset(7, 7), UDim2.new(0.5, -10, 0, 30), true)
+local backgroundsTab = button(menu, "BACKGROUNDS", UDim2.new(0.5, 3, 0, 7), UDim2.new(0.5, -10, 0, 30), false)
+controlsTab.TextSize = 8
+backgroundsTab.TextSize = 8
+
+local controlsPage = create("ScrollingFrame", {
+    Position = UDim2.fromOffset(7, MENU_TABS_H), Size = UDim2.new(1, -14, 0, SCROLL_H),
+    BackgroundTransparency = 1, ZIndex = 14, BorderSizePixel = 0,
+    ScrollBarThickness = isMobile and 6 or 5, ScrollBarImageColor3 = colors().Accent,
+    CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.None,
+    ScrollingDirection = Enum.ScrollingDirection.Y, ClipsDescendants = true,
+}, menu)
+bindTheme(controlsPage, "ScrollBarImageColor3", "Accent")
+
+local backgroundsPage = create("ScrollingFrame", {
+    Position = UDim2.fromOffset(7, MENU_TABS_H), Size = UDim2.new(1, -14, 0, SCROLL_H),
+    BackgroundTransparency = 1, Visible = false, ZIndex = 14, BorderSizePixel = 0,
+    ScrollBarThickness = isMobile and 6 or 5, ScrollBarImageColor3 = colors().Accent,
+    CanvasSize = UDim2.new(0, 0, 0, 185), AutomaticCanvasSize = Enum.AutomaticSize.None,
+    ScrollingDirection = Enum.ScrollingDirection.Y, ClipsDescendants = true,
+}, menu)
+bindTheme(backgroundsPage, "ScrollBarImageColor3", "Accent")
+
+-- ─── ACTION BAR ───
+local actionBar = create("TextButton", {
+    Name = "DNSButton", Position = UDim2.fromOffset(10, 44),
+    Size = UDim2.new(1, -20, 0, isMobile and 44 or 40),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.18,
+    BorderSizePixel = 0, AutoButtonColor = true, Active = true, Selectable = true,
+    Text = "DNS V1 · OFF", TextColor3 = colors().Text, TextSize = isMobile and 14 or 13,
+    Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center,
+    TextYAlignment = Enum.TextYAlignment.Center, ZIndex = 500,
+}, main)
+corner(actionBar, 12)
+local actionStroke = stroke(actionBar, colors().Accent, 1.25, 0.22)
+bindTheme(actionBar, "TextColor3", "Text")
+bindTheme(actionBar, "BackgroundColor3", "PanelAlt")
+bindTheme(actionStroke, "Color", "Accent")
+
+-- ─── FORWARDS ───
+local layoutControls, updateModeUI, updateLockState, updateKeyDisplay, setThemeImage = nil, nil, nil, nil, nil
+
+local function setTab(tabName)
+    state.tab = tabName; config.Tab = tabName
+    controlsPage.Visible = tabName == "Controls"
+    backgroundsPage.Visible = tabName == "Backgrounds"
+    controlsTab.BackgroundTransparency = tabName == "Controls" and 0.10 or 0.38
+    backgroundsTab.BackgroundTransparency = tabName == "Backgrounds" and 0.10 or 0.38
+    controlsTab.BackgroundColor3 = tabName == "Controls" and colors().Accent or colors().PanelAlt
+    backgroundsTab.BackgroundColor3 = tabName == "Backgrounds" and colors().Accent or colors().PanelAlt
+end
+controlsTab.MouseButton1Click:Connect(function() setTab("Controls"); saveConfig() end)
+backgroundsTab.MouseButton1Click:Connect(function() setTab("Backgrounds"); saveConfig() end)
+
+-- ─── ROW HELPERS ───
+local ctrlRows = {}
+local switchRefreshers = {}
+
+local function addCtrlRow(frame, height, modes, checkVisible)
+    table.insert(ctrlRows, { frame = frame, height = height, modes = modes or { V1 = true, V2 = true }, checkVisible = checkVisible })
+end
+
+local function row(parent, text, height)
+    local h = create("Frame", {
+        Size = UDim2.new(1, 0, 0, height or ROW_H),
+        BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.36,
+        BorderSizePixel = 0, ZIndex = 15, Active = true,
+    }, parent)
+    corner(h, 9)
+    local e = stroke(h, colors().Border, 1, 0.56)
+    bindTheme(h, "BackgroundColor3", "PanelAlt")
+    bindTheme(e, "Color", "Border")
+    label(h, text, UDim2.fromOffset(10, 0), UDim2.new(0.55, 0, 1, 0), isMobile and 10 or 9, Enum.Font.GothamBold)
+    return h
+end
+
+local function makeSwitch(parent, initial, onChanged)
+    local value = initial or false
+    local track = create("TextButton", {
+        Position = UDim2.new(1, -(SWITCH_W+10), 0.5, -SWITCH_H/2), Size = UDim2.fromOffset(SWITCH_W, SWITCH_H),
+        BackgroundColor3 = colors().Base, BackgroundTransparency = 0.15,
+        BorderSizePixel = 0, Text = "", AutoButtonColor = true, Active = true, ZIndex = 18,
+    }, parent)
+    corner(track, 14)
+    local knob = create("Frame", {
+        Position = UDim2.fromOffset(3, 3), Size = UDim2.fromOffset(SWITCH_H-6, SWITCH_H-6),
+        BackgroundColor3 = colors().Muted, BorderSizePixel = 0, ZIndex = 19,
+    }, track)
+    corner(knob, 10)
+    bindTheme(track, "BackgroundColor3", "Base")
+    local function refresh()
+        tween(knob, 0.16, { Position = UDim2.fromOffset(value and (SWITCH_W-SWITCH_H+3) or 3, 3), BackgroundColor3 = value and colors().Text or colors().Muted })
+        tween(track, 0.16, { BackgroundColor3 = value and colors().Accent or colors().Base })
+    end
+    local function setValue(v)
+        local nv = (v == true)
+        if value == nv then return end
+        value = nv
+        refresh()
+        if onChanged then onChanged(value) end
+    end
+    track.MouseButton1Click:Connect(function() setValue(not value) end)
+    refresh()
+    table.insert(switchRefreshers, refresh)
+    return function() return value end, setValue, refresh
+end
+
+local function inputBox(parent, x, w, defaultText)
+    local box = create("TextBox", {
+        Position = UDim2.new(1, x, 0.5, -INPUT_H/2), Size = UDim2.fromOffset(w, INPUT_H),
+        BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20,
+        BorderSizePixel = 0, Text = defaultText, PlaceholderText = "Value",
+        TextColor3 = colors().Text, PlaceholderColor3 = colors().Muted,
+        TextSize = isMobile and 12 or 11, Font = Enum.Font.GothamBold,
+        ClearTextOnFocus = false, Active = true,
+        TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 17,
+    }, parent)
+    corner(box, 8)
+    local e = stroke(box, colors().Border, 1, 0.50)
+    bindTheme(box, "BackgroundColor3", "PanelAlt")
+    bindTheme(box, "TextColor3", "Text")
+    bindTheme(e, "Color", "Border")
+    return box
+end
+
+-- ─── CONTROLS ROWS ───
+local v1PowerRow = row(controlsPage, "V1 POWER", ROW_H)
+addCtrlRow(v1PowerRow, ROW_H, { V1 = true, V2 = false })
+local v1PowerBox = inputBox(v1PowerRow, -138, 128, formatV1Power(config.V1Power))
+
+local v1DelayRow = row(controlsPage, "V1 DELAY", ROW_H)
+addCtrlRow(v1DelayRow, ROW_H, { V1 = true, V2 = false })
+local v1DelayBox = inputBox(v1DelayRow, -138, 128, string.format("%g", config.V1Delay))
+
+local v2PowerRow = row(controlsPage, "V2 POWER", ROW_H)
+addCtrlRow(v2PowerRow, ROW_H, { V1 = false, V2 = true })
+v2PowerBox = inputBox(v2PowerRow, -138, 128, tostring(config.Intensity))
+
+local keyRow = row(controlsPage, "KEYBIND", ROW_H)
+addCtrlRow(keyRow, ROW_H)
+local keyRowButton = button(keyRow, isMobile and "TOUCH · TAP BAR" or "", UDim2.new(1, -138, 0.5, -INPUT_H/2), UDim2.fromOffset(128, INPUT_H), false)
+keyRowButton.TextSize = isMobile and 8 or 8
+
+local cframeHolder = row(controlsPage, "CFRAME", ROW_H)
+addCtrlRow(cframeHolder, ROW_H)
+local getCFrame, setCFrame, cframeRefreshFn = makeSwitch(cframeHolder, state.cframe, function(v)
+    config.CFrameEnabled = v; state.cframe = v; applyWalkState(); saveConfig()
+end)
+cframeRefresh = cframeRefreshFn
+
+local customHolder = row(controlsPage, "CUSTOM CFRAME", ROW_H)
+addCtrlRow(customHolder, ROW_H)
+
+local customFields = nil
+local stunsBox = nil
+local delaySSBox = nil
+
+local getCustom = makeSwitch(customHolder, state.customCFrame, function(v)
+    state.customCFrame = v; config.CustomCFrame = v
+    if v then
+        config.CFrameStuds = math.max(1, math.floor(tonumber(state.stuns) or 2))
+        config.CFrameDelay = math.max(0, tonumber(state.delay) or 0.18)
+        config.CustomStuns = config.CFrameStuds; config.CustomDelay = config.CFrameDelay
+    else
+        config.CFrameStuds = 2; config.CFrameDelay = 0.18
+    end
+    if stunsBox then stunsBox.Text = tostring(config.CFrameStuds) end
+    if delaySSBox then delaySSBox.Text = tostring(config.CFrameDelay) end
+    state.stuns = tostring(config.CFrameStuds); state.delay = tostring(config.CFrameDelay)
+    if layoutControls then layoutControls() end
+    saveConfig()
+end)
+
+customFields = create("Frame", {
+    Size = UDim2.new(1, 0, 0, isMobile and 60 or 54),
+    BackgroundTransparency = 1, Visible = state.customCFrame, ZIndex = 15,
+}, controlsPage)
+
+label(customFields, "STUNS", UDim2.fromOffset(0, 0), UDim2.fromOffset(115, 16), 8, Enum.Font.GothamBold)
+stunsBox = create("TextBox", {
+    Position = UDim2.fromOffset(0, 18), Size = UDim2.fromOffset(115, 34),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20, BorderSizePixel = 0,
+    Text = state.stuns, TextColor3 = colors().Text, TextSize = isMobile and 12 or 10,
+    Font = Enum.Font.GothamBold, ClearTextOnFocus = false, Active = true,
+    TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 17,
+}, customFields)
+corner(stunsBox, 8)
+local stunsEdge = stroke(stunsBox, colors().Border, 1, 0.50)
+bindTheme(stunsBox, "BackgroundColor3", "PanelAlt"); bindTheme(stunsBox, "TextColor3", "Text"); bindTheme(stunsEdge, "Color", "Border")
+
+label(customFields, "SS DELAY", UDim2.fromOffset(125, 0), UDim2.fromOffset(115, 16), 8, Enum.Font.GothamBold)
+delaySSBox = create("TextBox", {
+    Position = UDim2.fromOffset(125, 18), Size = UDim2.fromOffset(115, 34),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20, BorderSizePixel = 0,
+    Text = state.delay, TextColor3 = colors().Text, TextSize = isMobile and 12 or 10,
+    Font = Enum.Font.GothamBold, ClearTextOnFocus = false, Active = true,
+    TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 17,
+}, customFields)
+corner(delaySSBox, 8)
+local dssEdge = stroke(delaySSBox, colors().Border, 1, 0.50)
+bindTheme(delaySSBox, "BackgroundColor3", "PanelAlt"); bindTheme(delaySSBox, "TextColor3", "Text"); bindTheme(dssEdge, "Color", "Border")
+
+addCtrlRow(customFields, isMobile and 60 or 54, { V1 = true, V2 = true }, function() return state.customCFrame end)
+
+local streamHolder = row(controlsPage, "STREAM", ROW_H)
+addCtrlRow(streamHolder, ROW_H, { V1 = true, V2 = false })
+local carryHolder = row(controlsPage, "CARRY", ROW_H)
+addCtrlRow(carryHolder, ROW_H, { V1 = true, V2 = false })
+local autoHolder = row(controlsPage, "AUTO", ROW_H)
+addCtrlRow(autoHolder, ROW_H, { V1 = false, V2 = true })
+
+local sizeRow = row(controlsPage, "SIZE", ROW_H)
+addCtrlRow(sizeRow, ROW_H)
+
+local sizeMinus = create("TextButton", {
+    Position = UDim2.new(1, -138, 0.5, -14), Size = UDim2.fromOffset(38, 28),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20, BorderSizePixel = 0,
+    Text = "−", TextColor3 = colors().Text, TextSize = 14, Font = Enum.Font.GothamBold,
+    AutoButtonColor = true, Active = true, ZIndex = 18,
+}, sizeRow)
+corner(sizeMinus, 8)
+local smEdge = stroke(sizeMinus, colors().Border, 1, 0.50)
+bindTheme(sizeMinus, "BackgroundColor3", "PanelAlt"); bindTheme(sizeMinus, "TextColor3", "Text"); bindTheme(smEdge, "Color", "Border")
+
+local scaleLabel = create("TextLabel", {
+    Position = UDim2.new(1, -94, 0.5, -14), Size = UDim2.fromOffset(52, 28),
+    BackgroundColor3 = colors().Base, BackgroundTransparency = 0.15, BorderSizePixel = 0,
+    Text = math.floor(config.Scale * 100 + 0.5) .. "%", TextColor3 = colors().Text,
+    TextSize = 11, Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, ZIndex = 18,
+}, sizeRow)
+corner(scaleLabel, 8)
+local slEdge = stroke(scaleLabel, colors().Border, 1, 0.50)
+bindTheme(scaleLabel, "BackgroundColor3", "Base"); bindTheme(scaleLabel, "TextColor3", "Text"); bindTheme(slEdge, "Color", "Border")
+
+local sizePlus = create("TextButton", {
+    Position = UDim2.new(1, -38, 0.5, -14), Size = UDim2.fromOffset(38, 28),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20, BorderSizePixel = 0,
+    Text = "+", TextColor3 = colors().Text, TextSize = 14, Font = Enum.Font.GothamBold,
+    AutoButtonColor = true, Active = true, ZIndex = 18,
+}, sizeRow)
+corner(sizePlus, 8)
+local spEdge = stroke(sizePlus, colors().Border, 1, 0.50)
+bindTheme(sizePlus, "BackgroundColor3", "PanelAlt"); bindTheme(sizePlus, "TextColor3", "Text"); bindTheme(spEdge, "Color", "Border")
+
+-- ─── SWITCHES ───
+local getStream = makeSwitch(streamHolder, config.V1Streamer, function(v)
+    config.V1Streamer = v; if refreshValueBoxes then refreshValueBoxes() end; saveConfig()
+end)
+local getCarry = makeSwitch(carryHolder, config.V1Carry, function(v)
+    config.V1Carry = v; if not v then onCarry = false; v1PayloadCache = nil end; saveConfig()
+end)
+local getAuto = makeSwitch(autoHolder, config.AutoMode, function(v)
+    config.AutoMode = v
+    if v then
+        local ai = computeAutoIntensity()
+        config.Intensity = clampIntensity(ai)
+        if v2PowerBox then v2PowerBox.Text = tostring(config.Intensity) end
+    end
+    saveConfig()
+end)
+
+refreshValueBoxes = function()
+    if config.V1Streamer then
+        v1PowerBox.Text = MASK; v1DelayBox.Text = MASK
+        v1PowerBox.TextEditable = false; v1DelayBox.TextEditable = false
+    else
+        v1PowerBox.Text = formatV1Power(config.V1Power)
+        v1DelayBox.Text = string.format("%g", config.V1Delay)
+        v1PowerBox.TextEditable = true; v1DelayBox.TextEditable = true
+    end
+    if not (config.StreamerMode and v2PowerBox and not v2PowerBox:IsFocused()) then
+        if v2PowerBox then v2PowerBox.Text = tostring(config.Intensity) end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════════
+--  FIRE LOOPS · MOBILE-SAFE
+-- ═══════════════════════════════════════════════════════════════
+local function paintRunning() state.enabled = true; if updateMainState then updateMainState() end end
+local function paintIdle() state.enabled = false; if updateMainState then updateMainState() end end
+
+local function startLaggingV1()
+    if lagging then return end
+    -- Resolver evento lazy, nunca bloquear el toggle
+    if not resolveEventV1() then return end
+    lagging = true
+    paintRunning()
+    lagThread = task.spawn(function()
+        while lagging do
+            if not resolveEventV1() then
+                task.wait(0.5)
+            else
+                local n = onCarry and config.V1CarryPower or config.V1Power
+                local d = onCarry and config.V1CarryDelay or config.V1Delay
+                -- Mobile-safe: pcall el payload Y el FireServer
+                local okPayload, payload = pcall(buildPayload, n)
+                if okPayload and payload then
+                    pcall(function() EventV1:FireServer(payload) end)
+                end
+                task.wait(d)
+            end
+        end
+    end)
+end
+
+local function stopLaggingV1()
+    if not lagging then return end
+    lagging = false
+    if lagThread then pcall(function() task.cancel(lagThread) end); lagThread = nil end
+    paintIdle()
+end
+
+local lagStats = { sent = 0, failed = 0, lastSent = 0 }
+local autoIntensity = config.Intensity
+
+local function startLaggingV2()
+    if lagging then return end
+    if not EventV2 then return end
+    autoIntensity = computeAutoIntensity()
+    setIntensity(autoIntensity)
+    saveConfig()
+    lagging = true
+    paintRunning()
+    lagStats.sent = 0; lagStats.failed = 0
+    lagThread = task.spawn(function()
+        local lastInt = -1
+        local payload = nil
+        local interval = 0.02
+        local nextTick = os.clock()
+        local lastAutoCheck = os.clock()
+        while lagging do
+            if os.clock() - lastAutoCheck > 8 then
+                lastAutoCheck = os.clock()
+                if config.AutoMode then
+                    local newAuto = computeAutoIntensity()
+                    if newAuto ~= autoIntensity then
+                        autoIntensity = newAuto; setIntensity(autoIntensity); saveConfig()
+                    end
+                end
+            end
+            if config.Intensity ~= lastInt then
+                lastInt = config.Intensity
+                local okBuild, p = pcall(getPayload, lastInt)
+                payload = okBuild and p or payload
+            end
+            if payload then
+                local ok = pcall(function() EventV2:FireServer(payload) end)
+                if ok then lagStats.sent = lagStats.sent + 1 else lagStats.failed = lagStats.failed + 1 end
+                lagStats.lastSent = os.clock()
+            end
+            nextTick = nextTick + interval
+            local sleep = nextTick - os.clock()
+            if sleep > 0 then task.wait(sleep) else nextTick = os.clock() end
+        end
+    end)
+    applyWalkState()
+end
+
+local function stopLaggingV2()
+    if not lagging then return end
+    lagging = false
+    if lagThread then pcall(function() task.cancel(lagThread) end); lagThread = nil end
+    paintIdle()
+    applyWalkState()
+end
+
+local lastToggleTime = 0
+local function safeToggle()
+    local now = tick()
+    if now - lastToggleTime < 0.25 then return end
+    lastToggleTime = now
+    if lagging then
+        if config.Mode == "V1" then stopLaggingV1() else stopLaggingV2() end
+    else
+        if config.Mode == "V1" then startLaggingV1() else startLaggingV2() end
+    end
+end
+
+updateModeUI = function()
+    subtitle.Text = config.Mode == "V1" and "DNS V1" or "DNS V2"
+    modeButton.Text = config.Mode
+    updateMainState()
+    refreshValueBoxes()
+    if layoutControls then layoutControls() end
+end
+
+local function setMode(m)
+    if m ~= "V1" and m ~= "V2" then return end
+    if config.Mode == m then return end
+    if lagging then
+        if config.Mode == "V1" then stopLaggingV1() else stopLaggingV2() end
+    end
+    config.Mode = m; EventV1 = nil; v1PayloadCache = nil; payloadCache = {}
+    updateModeUI(); saveConfig()
+end
+
+modeButton.MouseButton1Click:Connect(function() setMode(config.Mode == "V1" and "V2" or "V1") end)
+
+layoutControls = function()
+    local y = 0
+    for _, r in ipairs(ctrlRows) do
+        local vis = r.modes[config.Mode] == true
+        if vis and r.checkVisible then vis = r.checkVisible() end
+        r.frame.Visible = vis
+        if vis then
+            r.frame.Position = UDim2.fromOffset(0, y)
+            y = y + r.height + 6
+        end
+    end
+    controlsPage.CanvasSize = UDim2.new(0, 0, 0, math.max(y - 6, 0))
+end
+
+-- ─── BACKGROUNDS ───
+label(backgroundsPage, "CHOOSE A BACKGROUND", UDim2.fromOffset(2, 0), UDim2.new(1, -4, 0, 16), 8, Enum.Font.GothamBold)
+label(backgroundsPage, "The background fills the entire window.", UDim2.fromOffset(2, 14), UDim2.new(1, -4, 0, 13), 7, Enum.Font.Gotham)
+
+local themeCardInfo = {}
+local themeOrder = { "Rojo", "Azul", "Blanco", "Negro", "Rosa" }
+local cardPos = {
+    UDim2.fromOffset(1, 34), UDim2.fromOffset(122, 34),
+    UDim2.fromOffset(1, 82), UDim2.fromOffset(122, 82),
+    UDim2.fromOffset(1, 130),
+}
+
+for idx, tName in ipairs(themeOrder) do
+    local th = Themes[tName]
+    local card = create("TextButton", {
+        Position = cardPos[idx], Size = UDim2.fromOffset(113, 43),
+        BackgroundColor3 = th.Base, BorderSizePixel = 0, Text = "", AutoButtonColor = true,
+        Active = true, ClipsDescendants = true, ZIndex = 16,
+    }, backgroundsPage)
+    corner(card, 9)
+    create("UIGradient", { Color = ColorSequence.new({ ColorSequenceKeypoint.new(0, th.Base), ColorSequenceKeypoint.new(0.55, th.PanelAlt), ColorSequenceKeypoint.new(1, th.Accent) }), Rotation = 24 }, card)
+    local preview = create("ImageLabel", { Name = "ThemePreview", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = "", ImageTransparency = 0.06, ScaleType = Enum.ScaleType.Crop, Active = false, ZIndex = 17 }, card)
+    corner(preview, 9)
+    local shade = create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = th.Base, BackgroundTransparency = 0.67, BorderSizePixel = 0, Active = false, ZIndex = 18 }, card)
+    corner(shade, 9)
+    local footer = create("Frame", { Position = UDim2.new(0, 0, 1, -17), Size = UDim2.new(1, 0, 0, 17), BackgroundColor3 = tName == "Blanco" and th.PanelAlt or th.Base, BackgroundTransparency = tName == "Blanco" and 0.08 or 0.26, BorderSizePixel = 0, Active = false, ZIndex = 19 }, card)
+    corner(footer, 7)
+    create("TextLabel", { Position = UDim2.fromOffset(7, 0), Size = UDim2.new(1, -14, 1, 0), BackgroundTransparency = 1, Text = tName:upper(), TextColor3 = tName == "Blanco" and th.Text or Color3.new(1, 1, 1), TextSize = 8, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center, Active = false, ZIndex = 20 }, footer)
+    local edge = stroke(card, th.Accent, 1.25, tName == state.theme and 0.02 or 0.48)
+    table.insert(themeCardInfo, { name = tName, stroke = edge, preview = preview, shade = shade, footer = footer })
+    card.MouseButton1Click:Connect(function()
+        state.theme = tName; config.Theme = tName
+        for _, b in ipairs(themeBindings) do if b.object and b.object.Parent then pcall(function() b.object[b.property] = colors()[b.colorName] end) end end
+        tint.BackgroundColor3 = colors().Base
+        for _, p in ipairs(particles) do p.BackgroundColor3 = colors().Accent end
+        for _, info in ipairs(themeCardInfo) do
+            info.stroke.Color = info.name == state.theme and colors().Accent or Themes[info.name].Border
+            info.stroke.Transparency = info.name == state.theme and 0.02 or 0.48
+        end
+        setTab(state.tab)
+        for _, rf in ipairs(switchRefreshers) do rf() end
+        updateMainState(); updateLockState(); updateKeyDisplay(); updateModeUI(); setThemeImage(tName); saveConfig()
+    end)
+end
+
+-- ─── IMAGE LOADER ───
+local loadedImages = {}
+local function gf(name)
+    local r = nil
+    pcall(function() r = _G[name] end)
+    if r == nil then
+        local g = nil
+        pcall(function() g = getgenv end)
+        if type(g) == "function" then pcall(function() r = g()[name] end) end
+    end
+    return r
+end
+local reqFn, assetFn, writeFn, isfileFn, mkdirFn, isdirFn = gf("request") or gf("http_request"), gf("getcustomasset") or gf("getsynasset"), gf("writefile"), gf("isfile"), gf("makefolder"), gf("isfolder")
+
+local function fetchImage(name)
+    if type(reqFn) ~= "function" or type(assetFn) ~= "function" or type(writeFn) ~= "function" then return nil end
+    local folder = "ObsidianDNS"
+    local path = folder .. "/" .. name:lower() .. ".jpg"
+    pcall(function()
+        if type(isdirFn) == "function" and type(mkdirFn) == "function" and not isdirFn(folder) then mkdirFn(folder) end
+    end)
+    local exists = false
+    if type(isfileFn) == "function" then pcall(function() exists = isfileFn(path) end) end
+    if not exists then
+        local ok, resp = pcall(function() return reqFn({ Url = BackgroundUrls[name], Method = "GET" }) end)
+        if not ok or type(resp) ~= "table" or type(resp.Body) ~= "string" or #resp.Body == 0 then return nil end
+        if not pcall(function() writeFn(path, resp.Body) end) then return nil end
+    end
+    local ok, asset = pcall(function() return assetFn(path) end)
+    if ok and type(asset) == "string" then return asset end
+    return nil
+end
+
+setThemeImage = function(name)
+    local img = loadedImages[name]
+    if not img and AssetIds[name] ~= "" then img = AssetIds[name] end
+    backgroundImage.Image = img or ""
+    backgroundImage.ImageTransparency = img and 0.02 or 1
+    tint.BackgroundColor3 = colors().Base
+    tint.BackgroundTransparency = img and 0.88 or 0.24
+    for _, info in ipairs(themeCardInfo) do
+        local pi = loadedImages[info.name]
+        if not pi and AssetIds[info.name] ~= "" then pi = AssetIds[info.name] end
+        info.preview.Image = pi or ""
+        info.preview.ImageTransparency = pi and 0.04 or 1
+        info.preview.BackgroundColor3 = Themes[info.name].Base
+        info.shade.BackgroundColor3 = Themes[info.name].Base
+        info.footer.BackgroundColor3 = info.name == "Blanco" and Themes[info.name].PanelAlt or Themes[info.name].Base
+    end
+end
+
+-- ─── STATE UPDATES ───
+updateMainState = function()
+    local a = state.enabled
+    actionBar.Text = "DNS " .. config.Mode .. (a and " · ON" or " · OFF")
+    actionBar.TextColor3 = a and Color3.new(1, 1, 1) or colors().Text
+    actionBar.BackgroundColor3 = a and colors().Accent or colors().PanelAlt
+    actionBar.BackgroundTransparency = a and 0.05 or 0.18
+    actionStroke.Color = colors().Accent
+    actionStroke.Transparency = a and 0.02 or 0.22
+end
+
+updateLockState = function()
+    lockButton.Text = state.locked and "🔒" or "🔓"
+    lockButton.BackgroundColor3 = state.locked and colors().Accent or colors().PanelAlt
+end
+
+updateKeyDisplay = function()
+    if isMobile then
+        keyButton.Text = "TOUCH"
+        keyRowButton.Text = "TOUCH · TAP BAR"
+    else
+        local kn = tostring(state.key):gsub("Enum.KeyCode%.", "")
+        keyButton.Text = state.capturingKey and "..." or kn
+        keyRowButton.Text = state.capturingKey and "PRESS A KEY" or (kn .. "  ·  PC / GAMEPAD")
+    end
+end
+
+-- ─── EXPAND / SCALE ───
+local applyScale = nil
+
+local function setExpanded(exp)
+    state.expanded = exp; config.Expanded = exp
+    expandButton.Text = exp and "−" or "+"
+    menu.Visible = true
+    local s = config.Scale
+    local targetH = exp and MAIN_EXPANDED_H or BASE_H
+    tween(main, 0.23, { Size = UDim2.fromOffset(BASE_W, targetH) })
+    tween(wrapper, 0.23, { Size = UDim2.fromOffset(BASE_W * s, targetH * s) })
+    tween(menu, 0.23, { Size = exp and UDim2.new(1, -20, 0, MENU_H) or UDim2.new(1, -20, 0, 0) })
+    if not exp then task.delay(0.24, function() if not state.expanded then menu.Visible = false end end) end
+    task.delay(0.3, function() if applyScale then applyScale() end end)
+end
+
+applyScale = function()
+    local s = config.Scale
+    uiScale.Scale = s
+    local h = state.expanded and MAIN_EXPANDED_H or BASE_H
+    main.Size = UDim2.fromOffset(BASE_W, h)
+    wrapper.Size = UDim2.fromOffset(BASE_W * s, h * s)
+    local cam = Workspace.CurrentCamera
+    local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    local vw, vh = visualW(), visualH()
+    local cx = math.clamp(wrapper.Position.X.Offset, 0, math.max(0, vs.X - vw))
+    local cy = math.clamp(wrapper.Position.Y.Offset, 0, math.max(0, vs.Y - vh))
+    wrapper.Position = UDim2.fromOffset(cx, cy)
+    config.MainX = cx; config.MainY = cy
+end
+
+local function stepScale(delta)
+    config.Scale = math.clamp(math.floor((config.Scale + delta) * 100 + 0.5) / 100, 0.5, 2.0)
+    scaleLabel.Text = math.floor(config.Scale * 100 + 0.5) .. "%"
+    applyScale(); saveConfig()
+end
+
+sizeMinus.MouseButton1Click:Connect(function() stepScale(-0.05) end)
+sizePlus.MouseButton1Click:Connect(function() stepScale(0.05) end)
+expandButton.MouseButton1Click:Connect(function() setExpanded(not state.expanded); saveConfig() end)
+
+-- ═══ WIRING · TOGGLE ═══
+actionBar.MouseButton1Click:Connect(safeToggle)
+
+UserInputService.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+        and input.UserInputType ~= Enum.UserInputType.Touch then return end
+    local pos = Vector2.new(input.Position.X, input.Position.Y)
+    local ap = actionBar.AbsolutePosition
+    local as = actionBar.AbsoluteSize
+    if pos.X >= ap.X and pos.X <= ap.X + as.X
+        and pos.Y >= ap.Y and pos.Y <= ap.Y + as.Y then
+        safeToggle()
+    end
+end)
+
+lockButton.MouseButton1Click:Connect(function()
+    state.locked = not state.locked; config.MainLocked = state.locked; updateLockState(); saveConfig()
+end)
+
+v1PowerBox.FocusLost:Connect(function()
+    if config.V1Streamer then refreshValueBoxes(); return end
+    local d = parseV1Power(v1PowerBox.Text)
+    if d then config.V1Power = d; v1PayloadCache = nil end
+    refreshValueBoxes(); saveConfig()
+end)
+
+v1DelayBox.FocusLost:Connect(function()
+    if config.V1Streamer then refreshValueBoxes(); return end
+    local v = tonumber(v1DelayBox.Text)
+    if v and v > 0 then config.V1Delay = math.clamp(v, 0.01, 10) end
+    refreshValueBoxes(); saveConfig()
+end)
+
+v2PowerBox.FocusLost:Connect(function()
+    setIntensity(v2PowerBox.Text)
+    refreshValueBoxes(); saveConfig()
+end)
+
+stunsBox.FocusLost:Connect(function()
+    local v = tonumber(stunsBox.Text)
+    if v and v > 0 then
+        config.CFrameStuds = math.max(1, math.floor(v)); config.CustomStuns = config.CFrameStuds
+        state.stuns = tostring(config.CFrameStuds)
+    end
+    stunsBox.Text = state.stuns; saveConfig()
+end)
+
+delaySSBox.FocusLost:Connect(function()
+    local v = tonumber(delaySSBox.Text)
+    if v and v > 0 then
+        config.CFrameDelay = math.max(0, v); config.CustomDelay = config.CFrameDelay
+        state.delay = tostring(config.CFrameDelay)
+    end
+    delaySSBox.Text = state.delay; saveConfig()
+end)
+
+if not isMobile then
+    local function beginCapture()
+        state.capturingKey = true; updateKeyDisplay()
+    end
+    keyButton.MouseButton1Click:Connect(beginCapture)
+    keyRowButton.MouseButton1Click:Connect(beginCapture)
+    UserInputService.InputBegan:Connect(function(input, processed)
+        if state.capturingKey then
+            if input.KeyCode and input.KeyCode ~= Enum.KeyCode.Unknown then
+                state.key = input.KeyCode; config.Keybind = input.KeyCode.Name
+                state.capturingKey = false; updateKeyDisplay(); saveConfig()
+            end
+            return
+        end
+        if not processed and input.KeyCode == state.key then safeToggle() end
+    end)
+else
+    keyRowButton.MouseButton1Click:Connect(safeToggle)
+end
+
+-- ─── DRAG + CLAMP ───
+local dragging = false
+local dragInput = nil
+local dragStart = nil
+local startPosition = nil
+
+local function clampPos(pos)
+    local cam = Workspace.CurrentCamera
+    local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    local vw, vh = visualW(), visualH()
+    local x = math.clamp(pos.X.Offset + pos.X.Scale * vs.X, 0, math.max(0, vs.X - vw))
+    local y = math.clamp(pos.Y.Offset + pos.Y.Scale * vs.Y, 0, math.max(0, vs.Y - vh))
+    return UDim2.fromOffset(x, y)
+end
+
+dragHandle.InputBegan:Connect(function(input)
+    if state.locked then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true; dragStart = input.Position; startPosition = wrapper.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+
+dragHandle.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not dragging or state.locked or input ~= dragInput then return end
+    local delta = input.Position - dragStart
+    wrapper.Position = clampPos(UDim2.new(
+        startPosition.X.Scale, startPosition.X.Offset + delta.X,
+        startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
+    ))
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+        dragging = false
+        config.MainX = wrapper.Position.X.Offset; config.MainY = wrapper.Position.Y.Offset
+        saveConfig()
+    end
+end)
+
+task.spawn(function()
+    while screen and screen.Parent do
+        task.wait(1)
+        local ap = wrapper.AbsolutePosition
+        local sz = wrapper.AbsoluteSize
+        local cam = Workspace.CurrentCamera
+        local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+        if ap.X + sz.X < 0 or ap.X > vs.X or ap.Y + sz.Y < 0 or ap.Y > vs.Y then
+            wrapper.Position = centerPos()
+        end
+    end
+end)
+
+-- ═══ PERSISTENCE ═══
+task.spawn(function()
+    while true do
+        task.wait(2)
+        config.MainX = wrapper.Position.X.Offset; config.MainY = wrapper.Position.Y.Offset
+        config.Expanded = state.expanded; config.Tab = state.tab
+        config.CustomCFrame = state.customCFrame; config.CFrameEnabled = state.cframe
+        config.MainLocked = state.locked; config.Theme = state.theme
+        config.Keybind = tostring(state.key):gsub("Enum.KeyCode%.", "")
+        config.CustomStuns = tonumber(state.stuns) or config.CustomStuns
+        config.CustomDelay = tonumber(state.delay) or config.CustomDelay
+        saveConfig()
+    end
+end)
+
+pcall(function() screen.Destroying:Connect(function() saveConfig() end) end)
+pcall(function() screen.AncestryChanged:Connect(function(_, parent) if not parent then saveConfig() end end) end)
+pcall(function() Players.PlayerRemoving:Connect(function(plr) if plr == LocalPlayer then saveConfig() end end) end)
+
+for tName in pairs(BackgroundUrls) do
+    task.spawn(function()
+        local img = fetchImage(tName)
+        if img then
+            loadedImages[tName] = img
+            for _, info in ipairs(themeCardInfo) do
+                if info.name == tName then info.preview.Image = img; info.preview.ImageTransparency = 0.04 end
+            end
+            if state.theme == tName then setThemeImage(tName) end
+        end
+    end)
+end
+
+-- ─── INIT ───
+setTab(state.tab)
+updateLockState()
+updateKeyDisplay()
+setThemeImage(state.theme)
+layoutControls()
+updateModeUI()
+setExpanded(state.expanded)
+scaleLabel.Text = math.floor(config.Scale * 100 + 0.5) .. "%"
+applyScale()
+saveConfig()
