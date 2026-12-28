@@ -72,7 +72,28 @@ if not LocalPlayer then
 end
 local player = LocalPlayer
 
-local IsMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+local IsMobile = UserInputService.TouchEnabled
+
+-- Touch input is delivered through TouchMoved on phones/tablets. Do not rely
+-- on InputChanged for touch: some mobile clients/executors do not forward it.
+local function connectPointerMoved(pointer, callback)
+    if pointer and pointer.UserInputType == Enum.UserInputType.Touch then
+        return UserInputService.TouchMoved:Connect(function(changed)
+            if changed == pointer then
+                callback(changed.Position)
+            elseif changed and changed.UserInputType == Enum.UserInputType.Touch then
+                -- Single-finger fallback for clients that wrap the touch InputObject.
+                local touches = UserInputService:GetTouches()
+                if #touches <= 1 then callback(changed.Position) end
+            end
+        end)
+    end
+    return UserInputService.InputChanged:Connect(function(changed)
+        if changed.UserInputType == Enum.UserInputType.MouseMovement then
+            callback(changed.Position)
+        end
+    end)
+end
 
 local safeGuiTarget = nil
 local successCore, _ = pcall(function()
@@ -178,26 +199,28 @@ local function addHover(obj, normalColor, hoverColor, rowStroke)
 end
 
 local function makeDraggable(handle, target, onEnd)
-    local dragging, dragInput, startInputPos, startPos = false, nil, nil, nil
+    local dragging, dragInput, startInputPos, startPos, moveConnection = false, nil, nil, nil, nil
+    pcall(function() handle.Active = true end)
     handle.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragInput = input
-            startInputPos = input.Position
-            startPos = target.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End and dragging then
-                    dragging = false
-                    if onEnd then onEnd() end
-                end
-            end)
-        end
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input == dragInput) then
-            local d = input.Position - startInputPos
+        if input.UserInputType ~= Enum.UserInputType.MouseButton1 and input.UserInputType ~= Enum.UserInputType.Touch then return end
+        if moveConnection then moveConnection:Disconnect() moveConnection = nil end
+        dragging, dragInput = true, input
+        startInputPos, startPos = input.Position, target.Position
+        local scale = target:FindFirstChildOfClass("UIScale")
+        local factor = math.max(scale and scale.Scale or 1, 0.1)
+        moveConnection = connectPointerMoved(input, function(position)
+            if not dragging or dragInput ~= input then return end
+            local d = (position - startInputPos) / factor
             target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-        end
+        end)
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End or input.UserInputState == Enum.UserInputState.Cancel then
+                dragging = false
+                if moveConnection then moveConnection:Disconnect() moveConnection = nil end
+                dragInput = nil
+                if onEnd then onEnd() end
+            end
+        end)
     end)
 end
 
@@ -455,16 +478,34 @@ do
 end
 
 local function isEnemyPlot(plot)
-    if not plot or not plot:IsA("Model") then return false end
+    if not plot or not plot:IsA("Model") or not plot.Parent then return false end
     local sign = plot:FindFirstChild("PlotSign")
-    local yourBase = sign and sign:FindFirstChild("YourBase")
-    if yourBase and yourBase.Enabled then return false end
-    local sg = sign and sign:FindFirstChild("SurfaceGui")
+    if not sign then return false end
+
+    -- The local YourBase marker is authoritative when present. Never allow the
+    -- Priority scanner to classify the player's own plot as an enemy plot.
+    local yourBase = sign:FindFirstChild("YourBase")
+    if yourBase then
+        local ok, enabled = pcall(function() return yourBase.Enabled end)
+        if not ok or enabled == true then return false end
+    end
+
+    local sg = sign:FindFirstChild("SurfaceGui")
     local frame = sg and sg:FindFirstChild("Frame")
     local label = frame and frame:FindFirstChild("TextLabel")
-    if not label or label.Text == "Empty Base" then return false end
-    local owner = label.Text:gsub("'s [Bb]ase$", ""):gsub("%s+$", "")
-    return owner ~= player.Name and owner ~= player.DisplayName
+    if not label or not label:IsA("TextLabel") then return false end
+
+    local raw = tostring(label.Text or ""):gsub("<[^>]+>", "")
+        :gsub("^%s+", ""):gsub("%s+$", "")
+    if raw == "" or raw:lower() == "empty base" or raw == "?" then return false end
+
+    local owner = raw:gsub("'s [Bb]ase$", ""):gsub("%s+$", "")
+    local ownerLower = owner:lower()
+    if owner == "" or ownerLower == "empty base" or ownerLower == "?" then return false end
+    if ownerLower == tostring(player.Name):lower()
+        or ownerLower == tostring(player.DisplayName):lower() then return false end
+
+    return true
 end
 
 pcall(function()
@@ -4374,7 +4415,7 @@ task.spawn(function()
     end
 end)
 
-MainAllowBtn.MouseButton1Click:Connect(function()
+MainAllowBtn.Activated:Connect(function()
     local hrp = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
     local myBase = findMyBase()
     local target = nil
@@ -4726,7 +4767,7 @@ local function createModernToggle(parentCard, textLabel, initialState, onClick)
     end
     paint()
 
-    btn.MouseButton1Click:Connect(function()
+    btn.Activated:Connect(function()
         state = not state
         paint()
         onClick(state)
@@ -4881,7 +4922,7 @@ end
             corner(b, 7)
             stroke(b, T.STROKE, 1, 0.55)
             addHover(b, T.OFF_BG, T.HOVER)
-            b.MouseButton1Click:Connect(function() step(spec[4]) end)
+            b.Activated:Connect(function() step(spec[4]) end)
         end
         return r
     end
@@ -4970,23 +5011,23 @@ end
             HubConfig[key] = math.floor(lo + a * (hi - lo) + 0.5)
             show()
         end
-        local dragging = false
+        local draggingInput, moveConnection = nil, nil
         track.InputBegan:Connect(function(i)
-            if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-                dragging = true
-                setFromX(i.Position.X)
-            end
-        end)
-        UserInputService.InputChanged:Connect(function(i)
-            if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-                setFromX(i.Position.X)
-            end
-        end)
-        UserInputService.InputEnded:Connect(function(i)
-            if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
-                dragging = false
-                saveHubConfig()
-            end
+            if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
+            if moveConnection then moveConnection:Disconnect() moveConnection = nil end
+            draggingInput = i
+            setFromX(i.Position.X)
+            moveConnection = connectPointerMoved(i, function(position)
+                if draggingInput == i then setFromX(position.X) end
+            end)
+            i.Changed:Connect(function()
+                if draggingInput == i and (i.UserInputState == Enum.UserInputState.End
+                    or i.UserInputState == Enum.UserInputState.Cancel) then
+                    draggingInput = nil
+                    if moveConnection then moveConnection:Disconnect() moveConnection = nil end
+                    saveHubConfig()
+                end
+            end)
         end)
         show()
         FUNHUBUI.cfgRefresh[#FUNHUBUI.cfgRefresh + 1] = show
@@ -5089,7 +5130,7 @@ end)()
         corner(b, 7)
         local s = stroke(b, T.STROKE, 1, 0.55)
         addHover(b, T.OFF_BG, T.HOVER)
-        b.MouseButton1Click:Connect(function()
+        b.Activated:Connect(function()
             b.BackgroundColor3 = T.GREEN1
             s.Color = T.GREEN_STROKE
             task.delay(0.25, function()
@@ -5161,7 +5202,7 @@ end)()
             corner(b, 7)
             stroke(b, T.STROKE, 1, 0.55)
             addHover(b, T.OFF_BG, T.HOVER)
-            b.MouseButton1Click:Connect(function() step(spec[4]) end)
+            b.Activated:Connect(function() step(spec[4]) end)
         end
         rows[1] = r1
 
@@ -5348,13 +5389,13 @@ SlotDisplay.FocusLost:Connect(function()
     updateSlot(math.clamp(n, 1, FUNHUB.maxPodium()))
 end)
 
-LeftBtn.MouseButton1Click:Connect(function()
+LeftBtn.Activated:Connect(function()
     local nextSlot = selectedSlot - 1
     if nextSlot < 1 then nextSlot = 1 end
     updateSlot(nextSlot)
 end)
 
-RightBtn.MouseButton1Click:Connect(function()
+RightBtn.Activated:Connect(function()
     local nextSlot = selectedSlot + 1
     if nextSlot > FUNHUB.maxPodium() then nextSlot = FUNHUB.maxPodium() end
     updateSlot(nextSlot)
@@ -5426,8 +5467,8 @@ local function cycleBase(dir)
     refreshBaseName()
 end
 
-BaseLeft.MouseButton1Click:Connect(function() cycleBase(-1) end)
-BaseRight.MouseButton1Click:Connect(function() cycleBase(1) end)
+BaseLeft.Activated:Connect(function() cycleBase(-1) end)
+BaseRight.Activated:Connect(function() cycleBase(1) end)
 
 task.spawn(function()
     while FUNHUB_ALIVE() and BaseName.Parent do
@@ -5469,7 +5510,7 @@ local Row6 = createRowFrame(36, 2)
 local StealBg
 TeleportBtn, StealBg = actionButton(Row6, "STEAL NOW", true)
 FUNHUBUI.fit(TeleportBtn, 14, 16)
-TeleportBtn.MouseButton1Click:Connect(function() FUNHUB.execute() end)
+TeleportBtn.Activated:Connect(function() FUNHUB.execute() end)
 
 do
     local flashUntil, flashText = 0, ""
@@ -5503,7 +5544,7 @@ end
 
 local Row5 = createRowFrame(30, 3)
 local ActivateBtn = actionButton(Row5, "Instant Reset", false)
-ActivateBtn.MouseButton1Click:Connect(function() FUNHUB.activate() end)
+ActivateBtn.Activated:Connect(function() FUNHUB.activate() end)
 
 local isSpeedVisible = HubConfig.hexSpeedVisible or false
 local HexSpeedFrameRef = nil
@@ -5573,7 +5614,7 @@ do
             l.TextColor3 = state and T.ON_TEXT or T.OFF_TEXT
         end
         paint()
-        btn.MouseButton1Click:Connect(function()
+        btn.Activated:Connect(function()
             state = not state
             paint()
             onToggle(state)
@@ -5715,7 +5756,7 @@ rowLabel(Row4, "Steal Keybind", 0.5)
 local KeybindBtn = pillButton(Row4, 56, currentStealKey and currentStealKey.Name or "None")
 
 local isBinding = false
-KeybindBtn.MouseButton1Click:Connect(function()
+KeybindBtn.Activated:Connect(function()
     if FUNHUBKeys.blocked() then return end
     if FUNHUBUI.beginStealBinding then FUNHUBUI.beginStealBinding() return end
     isBinding, FUNHUBUI.bindingInput = true, true
@@ -5788,7 +5829,7 @@ local function switchTab(tabName)
 end
 
 for name, btn in pairs(FUNHUBUI.tabBtns) do
-    btn.MouseButton1Click:Connect(function() switchTab(name) end)
+    btn.Activated:Connect(function() switchTab(name) end)
 end
 switchTab("Main")
 
@@ -6523,7 +6564,7 @@ end
         b.ZIndex = 5
         b.Parent = t.lbl.Parent
         local last = 0
-        b.MouseButton1Click:Connect(function()
+        b.Activated:Connect(function()
             local now = os.clock()
             if now - last <= 0.4 then
                 last = 0
@@ -6948,7 +6989,7 @@ end)()
         hunting = false
         hitBtn.Text = "HIT"
     end
-    hitBtn.MouseButton1Click:Connect(function()
+    hitBtn.Activated:Connect(function()
         if hunting then return end
         if pendingHome then task.spawn(goHome) return end
         if shown then task.spawn(hunt, shown) end
@@ -7024,8 +7065,8 @@ do
     }
     local lastMoveDir = Vector3.zero
     FUNHUBFx.motion = S
-    -- Whyhzzea delivery fix: 15 studs/s only inside your own delivery box while carrying as a giant.
-    -- Reuse this controller's horizontal force; index streamed zones only once.
+    -- Anti Delivery: cap Giant carry movement at 15 studs/s from 10 studs outside
+    -- the perimeter of the player's own DeliveryHitbox. Index streamed zones once.
     function S.clearDelivery()
         for _, link in ipairs(S.delivery.links) do link:Disconnect() end
         table.clear(S.delivery.links)
@@ -7048,34 +7089,43 @@ do
         S.delivery.links[2] = plots.DescendantRemoving:Connect(function(part) S.delivery.parts[part] = nil end)
         for _, part in ipairs(plots:GetDescendants()) do consider(part) end
     end
+    local DELIVERY_APPROACH_STUDS = 10
     function S.inDelivery(root)
         local plots = S.delivery.plots
-        if not (root and plots) then return false end
-        local owner, ownerResolved
+        if not (root and root.Parent and plots and plots.Parent) then return false end
+
+        -- Use the base ownership sign directly; this still works when Quick Grab
+        -- has never been enabled and when the client is on a touch-only device.
+        local owner = findMyBase()
+        if not owner or not owner.Parent or not owner:IsDescendantOf(plots) then return false end
+
         for part in pairs(S.delivery.parts) do
-            if not part.Parent or part.Name ~= "DeliveryHitbox" or not part:IsDescendantOf(plots) then
-                S.delivery.parts[part] = nil
+            if not part.Parent or part.Name ~= "DeliveryHitbox" or not part:IsDescendantOf(owner) then
+                if not part.Parent or not part:IsDescendantOf(plots) then S.delivery.parts[part] = nil end
             else
+                -- Distance from the oriented hitbox's horizontal perimeter. The
+                -- 10-stud approach radius is measured outside the hitbox, not from
+                -- the plot center, and never includes another player's delivery.
                 local relative = part.CFrame:PointToObjectSpace(root.Position)
                 local half = part.Size * 0.5
-                if math.abs(relative.X) <= half.X and math.abs(relative.Y) <= half.Y + 3
-                    and math.abs(relative.Z) <= half.Z then
-                    if not ownerResolved then
-                        -- Resolve only while inside a zone, using the strict own-base
-                        -- resolver even when Quick Grab is off. Never use a nearest base.
-                        local actions = FUNHUBFx.actions
-                        local quickGrab = actions and actions.quickGrab
-                        local ok, plot = pcall(function() return quickGrab and quickGrab.OwnPlot() end)
-                        owner, ownerResolved = ok and plot or nil, true
-                        if not owner or not owner:IsDescendantOf(plots) then return false end
+                if math.abs(relative.Y) <= half.Y + 6 then
+                    local dx = math.max(math.abs(relative.X) - half.X, 0)
+                    local dz = math.max(math.abs(relative.Z) - half.Z, 0)
+                    if (dx * dx + dz * dz) <= (DELIVERY_APPROACH_STUDS * DELIVERY_APPROACH_STUDS) then
+                        return true
                     end
-                    if part:IsDescendantOf(owner) then return true end
                 end
             end
         end
         return false
     end
     function S.release()
+        -- Do not leave the 15-stud Anti Delivery velocity latched after leaving
+        -- the 10-stud approach area, disabling the toggle, or respawning.
+        if S.mode == "Delivery" and S.root and S.root.Parent then
+            local velocity = S.root.AssemblyLinearVelocity
+            S.root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
+        end
         if S.force then S.force:Destroy() S.force = nil end
         if S.attachment then S.attachment:Destroy() S.attachment = nil end
         S.root, S.mode = nil, "Off"
@@ -7169,9 +7219,8 @@ do
             return hum.WalkSpeed, "Instant Walk"
         end
     end
-    -- Exact profile movement from the supplied VRX7 controller. This function
-    -- only owns Normal / Carry / Cloak movement; Steal, Delivery and Carpet stay
-    -- on the Hub's normal Heartbeat path so their movement is never doubled.
+    -- Exact profile movement from the supplied controller. This function owns
+    -- Normal / Carry / Cloak and the 10-stud Delivery approach on each physics step.
     function S.applyPotionProfile()
         if S.stopped or not FUNHUB_ALIVE() then return end
         local char = player.Character
@@ -7192,7 +7241,7 @@ do
 
         local flying = S.flyTool(char) ~= nil
         local speed, mode = S.choose(char, hum, flying, isStealBoostLive())
-        if mode ~= "PotionNormal" and mode ~= "PotionCarry" and mode ~= "PotionCloak" then
+        if mode ~= "PotionNormal" and mode ~= "PotionCarry" and mode ~= "PotionCloak" and mode ~= "Delivery" then
             return
         end
 
@@ -7239,7 +7288,7 @@ do
         local speed, mode = S.choose(char, hum, flying, isStealBoostLive())
         if not speed then
             -- Drop the last horizontal boost when Carpet or a speed profile is disabled.
-            if S.root == root and (S.mode == "Carpet" or S.mode == "PotionNormal"
+            if S.root == root and (S.mode == "Carpet" or S.mode == "Delivery" or S.mode == "PotionNormal"
                 or S.mode == "PotionCarry" or S.mode == "PotionCloak") then
                 local velocity = root.AssemblyLinearVelocity
                 root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
@@ -7249,13 +7298,13 @@ do
         local flat = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
         if flat.Magnitude > 0.001 then lastMoveDir = flat end
 
-        -- Normal / Carry / Cloak are applied only in PreSimulation and
-        -- PostSimulation by S.applyPotionProfile, matching the supplied code.
-        -- Heartbeat only records the selected profile and clears old constraints.
-        if mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak" then
+        -- Normal / Carry / Cloak and Delivery are applied in PreSimulation and
+        -- PostSimulation by S.applyPotionProfile. Heartbeat only records the mode.
+        if mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak" or mode == "Delivery" then
             if S.force or S.root ~= root then S.release() end
             S.root, S.mode = root, mode
-            FUNHUBFx.potionSpeedActive = true
+            FUNHUBFx.potionSpeedActive = mode == "Delivery" or mode == "PotionNormal"
+                or mode == "PotionCarry" or mode == "PotionCloak"
             return
         end
 
@@ -7322,9 +7371,8 @@ do
             end
         end
     end
-    -- Keep the Hub's other movement features on Heartbeat (not doubled), and
-    -- apply the supplied Normal / Carry / Cloak velocity code before and after
-    -- simulation so the game does not overwrite the speed between physics steps.
+    -- Apply Normal / Carry / Cloak and Anti Delivery movement before and after
+    -- physics so touch-joystick input is not overwritten between simulation steps.
     S.links[#S.links + 1] = RunService.Heartbeat:Connect(runMovementPhase)
     S.links[#S.links + 1] = RunService.PreSimulation:Connect(function()
         local ok, err = pcall(S.applyPotionProfile)
@@ -8751,6 +8799,7 @@ function U.loadPos(key, f)
     if type(p) == "table" and #p == 4 then f.Position = UDim2.new(p[1], p[2], p[3], p[4]) end
 end
 function U.drag(handle, target, key, onClick, onHold)
+    pcall(function() handle.Active = true end)
     handle.InputBegan:Connect(function(i)
         if i.UserInputType ~= MB1 and i.UserInputType ~= TOUCH then return end
         if FUNHUBUI.bindingInput or FUNHUBKeys.blocked(i) then return end
@@ -8765,9 +8814,10 @@ function U.drag(handle, target, key, onClick, onHold)
                 end
             end)
         end
-        local mv = UserInputService.InputChanged:Connect(function(j)
-            if not held and (j.UserInputType == MOVE or j == i) then
-                local d = (j.Position - start) / uiScale.Scale
+        local mv = connectPointerMoved(i, function(pointerPosition)
+            if not held then
+                local factor = math.max(uiScale.Scale * U.panelScale(target), 0.1)
+                local d = (pointerPosition - start) / factor
                 if math.abs(d.X) + math.abs(d.Y) > 4 then moved = true end
                 if moved and not U.locked then
                     target.Position = UDim2.new(pos.X.Scale, pos.X.Offset + d.X, pos.Y.Scale, pos.Y.Offset + d.Y)
@@ -8881,7 +8931,7 @@ function U.applyTransparency()
 end
 
 function U.header(f, title, h, ts, key)
-    local hd = new("Frame", { Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 1 }, f)
+    local hd = new("Frame", { Size = UDim2.new(1, 0, 0, h), BackgroundTransparency = 1, Active = true }, f)
     U.pad(hd, 10, 10)
     local t = U.text("TextLabel", hd, title, ts, WB, C.WHITE)
     t.Size = UDim2.new(1, -82, 1, 0)
@@ -8898,13 +8948,13 @@ function U.hbtn(btns, text, order, fn)
     local b = U.text("TextButton", btns, text, 14, WB, C.DIM, Enum.TextXAlignment.Center)
     b.Size = UDim2.fromOffset(22, 22)
     b.LayoutOrder = order
-    b.MouseButton1Click:Connect(fn)
+    b.Activated:Connect(fn)
     return b
 end
 function U.resizer(f, minW, minH, key, size)
     -- Invisible resize hit-area: preserve resizing on floating utility panels without drawing
     -- the two corner strokes that looked like a stray "__|" mark.
-    local hitSize = size or 14
+    local hitSize = size or (IsMobile and 20 or 14)
     local b = new("TextButton", { AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -2, 1, -2),
         Size = UDim2.fromOffset(hitSize, hitSize), BackgroundTransparency = 1, BorderSizePixel = 0,
         Text = "", AutoButtonColor = false, ZIndex = 6 }, f)
@@ -8913,9 +8963,10 @@ function U.resizer(f, minW, minH, key, size)
         local start, sz = i.Position, f.Size
         local maxW = math.max(minW, math.min(root.Size.X.Offset - 24, 540))
         local maxH = math.max(minH, math.min(root.Size.Y.Offset - 24, 500))
-        local mv = UserInputService.InputChanged:Connect(function(j)
-            if (j.UserInputType == MOVE or j == i) and not U.locked then
-                local d = (j.Position - start) / (uiScale.Scale * U.panelScale(f))
+        local mv = connectPointerMoved(i, function(pointerPosition)
+            if not U.locked then
+                local factor = math.max(uiScale.Scale * U.panelScale(f), 0.1)
+                local d = (pointerPosition - start) / factor
                 local width = math.clamp(sz.X.Offset + d.X, minW, maxW)
                 local height = math.clamp(sz.Y.Offset + d.Y, minH, maxH)
                 f.Size = UDim2.fromOffset(width, height)
@@ -9099,7 +9150,7 @@ function U.chip(parent, name, fn)
         b.Text = AC.keys[name] and U.shortKey(AC.keys[name]) or "—"
     end
     show()
-    b.MouseButton1Click:Connect(function() if U.beginBinding(name, show) then b.Text = "..." end end)
+    b.Activated:Connect(function() if U.beginBinding(name, show) then b.Text = "..." end end)
     -- Right click is an assignable input. Backspace clears; Escape cancels.
     R.rows[#R.rows + 1] = show
     return b
@@ -9149,7 +9200,7 @@ function U.toggle(parent, text, opt)
             if not ok then warn("[FUNHUB] " .. text .. ": " .. tostring(err)) end
         end
     end
-    hit.MouseButton1Click:Connect(function()
+    hit.Activated:Connect(function()
         if not FUNHUBUI.bindingInput and not FUNHUBKeys.blocked() then set(not state) end
     end)
     if opt.dots then
@@ -9161,7 +9212,7 @@ function U.toggle(parent, text, opt)
         b.AnchorPoint = Vector2.new(1, 0.5)
         b.Position = UDim2.new(1, -45, 0.5, 0)
         b.Size = UDim2.new(0, 28, 1, 0)
-        b.MouseButton1Click:Connect(function() opt.dots(r) end)
+        b.Activated:Connect(function() opt.dots(r) end)
     end
     if opt.chip then U.chip(r, opt.chip, function() set(not state) end) end
     if opt.keyName then
@@ -9194,7 +9245,7 @@ function U.slider(parent, text, lo, hi, step, get, setv)
     R.bg2[#R.bg2 + 1] = fill
     local knob = new("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Size = UDim2.fromOffset(13, 13), BackgroundColor3 = C.TEXT, BorderSizePixel = 0 }, track)
     U.round(knob, 10)
-    local grab = new("TextButton", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(1, 0, 0, 18),
+    local grab = new("TextButton", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 0, 0.5, 0), Size = UDim2.new(1, 0, 0, IsMobile and 26 or 18),
         BackgroundTransparency = 1, Text = "", AutoButtonColor = false, ZIndex = 2 }, track)
     local dec = step >= 1 and 0 or (step >= 0.1 and 1 or 2)
     local function fmt(v)
@@ -9215,18 +9266,25 @@ function U.slider(parent, text, lo, hi, step, get, setv)
         local ok, err = pcall(setv, v)
         if not ok then warn("[FUNHUB] " .. text .. ": " .. tostring(err)) end
     end
-    local sliding = nil
+    local sliding, slideMove = nil, nil
     local function at(x)
         apply(lo + (hi - lo) * math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1))
     end
     grab.InputBegan:Connect(function(i)
-        if i.UserInputType == MB1 or i.UserInputType == TOUCH then sliding = i at(i.Position.X) end
-    end)
-    U.on(UserInputService.InputChanged, function(i)
-        if sliding and (i.UserInputType == MOVE or i == sliding) then at(i.Position.X) end
-    end)
-    U.on(UserInputService.InputEnded, function(i)
-        if sliding and (i.UserInputType == MB1 or i == sliding) then sliding = nil end
+        if i.UserInputType ~= MB1 and i.UserInputType ~= TOUCH then return end
+        if slideMove then slideMove:Disconnect() slideMove = nil end
+        sliding = i
+        at(i.Position.X)
+        slideMove = connectPointerMoved(i, function(position)
+            if sliding == i then at(position.X) end
+        end)
+        i.Changed:Connect(function()
+            if sliding == i and (i.UserInputState == Enum.UserInputState.End
+                or i.UserInputState == Enum.UserInputState.Cancel) then
+                sliding = nil
+                if slideMove then slideMove:Disconnect() slideMove = nil end
+            end
+        end)
     end)
     box.FocusLost:Connect(function()
         local n = tonumber(box.Text)
@@ -9288,7 +9346,7 @@ function U.drop(parent, text, options, opt)
             local b = U.text("TextButton", list, o, 12, WR, C.DIM)
             b.Size = UDim2.new(1, 0, 0, 26)
             b.LayoutOrder = i
-            b.MouseButton1Click:Connect(function()
+            b.Activated:Connect(function()
                 if opt.multi then
                     local g = table.clone(type(opt.get()) == "table" and opt.get() or {})
                     local idx = table.find(g, o)
@@ -9313,7 +9371,7 @@ function U.drop(parent, text, options, opt)
         list.CanvasPosition = Vector2.zero
         refresh()
     end
-    hit.MouseButton1Click:Connect(function()
+    hit.Activated:Connect(function()
         list.Visible = not list.Visible
         a.Rotation = list.Visible and 180 or 0
         if list.Visible then
@@ -9349,7 +9407,7 @@ function U.button(parent, text, fn, bg, keyName)
         l.Text = key and (baseText .. " (" .. U.shortKey(key) .. ")") or baseText
     end
     show()
-    h.MouseButton1Click:Connect(function()
+    h.Activated:Connect(function()
         if FUNHUBUI.bindingInput or FUNHUBKeys.blocked() then return end
         local ok, err = pcall(fn, l)
         if not ok then warn("[FUNHUB] " .. text .. ": " .. tostring(err)) end
@@ -9372,7 +9430,7 @@ function U.stepper(parent, textf, dec, inc)
         b.Size = UDim2.fromOffset(26, 20)
         b.ZIndex = 3
         U.round(b, 6)
-        b.MouseButton1Click:Connect(function() pcall(s[4]) l.Text = textf() end)
+        b.Activated:Connect(function() pcall(s[4]) l.Text = textf() end)
     end
     R.rows[#R.rows + 1] = function() l.Text = textf() end
     return l
@@ -9394,7 +9452,7 @@ function U.keyRow(parent, text, name, fn)
         b.Text = AC.keys[name] and U.shortKey(AC.keys[name]) or "None"
     end
     show()
-    b.MouseButton1Click:Connect(function() if U.beginBinding(name, show) then b.Text = "..." end end)
+    b.Activated:Connect(function() if U.beginBinding(name, show) then b.Text = "..." end end)
     R.rows[#R.rows + 1] = show
 end
 function U.input(parent, text, ph, init, onDone, readOnly)
@@ -9532,7 +9590,7 @@ function U.repaintAccent()
     saveHubConfig()
 end
 local lockBtn = U.hbtn(mainBtns, U.locked and "🔒" or "🔓", 1, function() end)
-lockBtn.MouseButton1Click:Connect(function()
+lockBtn.Activated:Connect(function()
     U.locked = not U.locked
     lockBtn.Text = U.locked and "🔒" or "🔓"
     U.set("guiLock", U.locked)
@@ -9609,7 +9667,7 @@ for i, name in ipairs(tabOrder) do
     TABS[name] = { btn = b, line = line }
     PAGES[name] = U.scroller(pageHolder, UDim2.new(), UDim2.fromScale(1, 1), 10, 8)
     PAGES[name].Visible = false
-    b.MouseButton1Click:Connect(function() U.selectTab(name) end)
+    b.Activated:Connect(function() U.selectTab(name) end)
 end
 
 U.on(tabBar:GetPropertyChangedSignal("AbsoluteSize"), function()
@@ -9770,7 +9828,7 @@ function U.popup(title, key)
     x.AnchorPoint = Vector2.new(1, 0.5)
     x.Position = UDim2.new(1, 0, 0.5, 0)
     x.Size = UDim2.fromOffset(24, 24)
-    x.MouseButton1Click:Connect(function() U.showWindow(f, false) end)
+    x.Activated:Connect(function() U.showWindow(f, false) end)
     U.drag(hd, f, "pop_" .. key)
     local body = U.scroller(f, UDim2.fromOffset(0, 30), UDim2.new(1, 0, 1, -30), 8, 5)
     local lay = body:FindFirstChildOfClass("UIListLayout")
@@ -9946,7 +10004,8 @@ function F.brainrots(force)
     local function snapshot(items)
         local copy = {}
         for _, item in ipairs(items) do
-            if item.plot.Parent and item.model.Parent and item.model:IsDescendantOf(item.plot) then
+            if item.plot and item.plot.Parent and isEnemyPlot(item.plot)
+                and item.model and item.model.Parent and item.model:IsDescendantOf(item.plot) then
                 copy[#copy + 1] = table.clone(item)
             end
         end
@@ -9955,58 +10014,87 @@ function F.brainrots(force)
     if not force and F.brainrotCache and now < F.brainrotCache.expires then
         return snapshot(F.brainrotCache.items)
     end
+
     local out = {}
     for _, plot in ipairs(F.enemyPlots()) do
-        local pods = plot:FindFirstChild("AnimalPodiums")
-        local spots, models, edges = {}, {}, {}
-        for _, pod in ipairs(pods and pods:GetChildren() or {}) do
-            local base = pod:FindFirstChild("Base")
-            local spawn = base and base:FindFirstChild("Spawn")
-            if spawn and spawn:IsA("BasePart") and tonumber(pod.Name) then
-                spots[#spots + 1] = { slot = tonumber(pod.Name), part = spawn, pod = pod }
-            end
-        end
-        table.sort(spots, function(a, b) return a.slot < b.slot end)
-        for _, model in ipairs(plot:GetDescendants()) do
-            if model:IsA("Model") and ANIMALS[model.Name] then
-                local parent, nested = model.Parent, false
-                while parent and parent ~= plot do
-                    if parent:IsA("Model") and ANIMALS[parent.Name] then nested = true break end
-                    parent = parent.Parent
+        -- Revalidate ownership at scan time: Priority only sees confirmed foreign bases.
+        if isEnemyPlot(plot) then
+            local pods = plot:FindFirstChild("AnimalPodiums")
+            local spots, models, edges = {}, {}, {}
+            for _, pod in ipairs(pods and pods:GetChildren() or {}) do
+                local base = pod:FindFirstChild("Base")
+                local spawn = base and base:FindFirstChild("Spawn")
+                if spawn and spawn:IsA("BasePart") and tonumber(pod.Name) then
+                    spots[#spots + 1] = { slot = tonumber(pod.Name), part = spawn, pod = pod }
                 end
-                if not nested then
-                    local ok, pivot = pcall(model.GetPivot, model)
-                    if ok then
-                        local text, value = F.genOf(model)
-                        local item = { model = model, plot = plot, name = model.Name, gen = value or F.genValue(text),
-                            genText = text, owner = F.ownerName(plot), rarity = F.rarity(model.Name) }
-                        models[#models + 1] = item
-                        for _, spot in ipairs(spots) do
-                            local distance = (spot.part.Position - pivot.Position).Magnitude
-                            if distance < 14 then
-                                edges[#edges + 1] = { item = item, spot = spot, distance = distance,
-                                    inside = model:IsDescendantOf(spot.pod) }
+            end
+            table.sort(spots, function(a, b) return a.slot < b.slot end)
+
+            for _, model in ipairs(plot:GetDescendants()) do
+                if model:IsA("Model") and ANIMALS[model.Name] then
+                    local parent, nested = model.Parent, false
+                    while parent and parent ~= plot do
+                        if parent:IsA("Model") and ANIMALS[parent.Name] then
+                            nested = true
+                            break
+                        end
+                        parent = parent.Parent
+                    end
+                    if not nested then
+                        local ok, pivot = pcall(model.GetPivot, model)
+                        if ok then
+                            local text, value = F.genOf(model)
+                            local item = {
+                                model = model,
+                                plot = plot,
+                                name = model.Name,
+                                gen = value or F.genValue(text),
+                                genText = text,
+                                owner = F.ownerName(plot),
+                                rarity = F.rarity(model.Name),
+                            }
+                            models[#models + 1] = item
+                            for _, spot in ipairs(spots) do
+                                local distance = (spot.part.Position - pivot.Position).Magnitude
+                                if distance < 14 then
+                                    edges[#edges + 1] = {
+                                        item = item,
+                                        spot = spot,
+                                        distance = distance,
+                                        inside = model:IsDescendantOf(spot.pod),
+                                    }
+                                end
                             end
                         end
                     end
                 end
             end
-        end
-        table.sort(edges, function(a, b)
-            if a.inside ~= b.inside then return a.inside end
-            if a.distance ~= b.distance then return a.distance < b.distance end
-            if a.spot.slot ~= b.spot.slot then return a.spot.slot < b.spot.slot end
-            return a.item.name < b.item.name
-        end)
-        local used = {}
-        for _, edge in ipairs(edges) do
-            if not edge.item.slot and not used[edge.spot.pod] then
-                edge.item.slot, edge.item.spawn = edge.spot.slot, edge.spot.part
-                used[edge.spot.pod] = true
+
+            table.sort(edges, function(a, b)
+                if a.inside ~= b.inside then return a.inside end
+                if a.distance ~= b.distance then return a.distance < b.distance end
+                if a.spot.slot ~= b.spot.slot then return a.spot.slot < b.spot.slot end
+                return a.item.name < b.item.name
+            end)
+            local used = {}
+            for _, edge in ipairs(edges) do
+                if not edge.item.slot and not used[edge.spot.pod] then
+                    edge.item.slot, edge.item.spawn = edge.spot.slot, edge.spot.part
+                    used[edge.spot.pod] = true
+                end
+            end
+
+            -- Ownership may change while streamed descendants are being scanned.
+            if isEnemyPlot(plot) then
+                for _, item in ipairs(models) do
+                    if item.model.Parent and item.model:IsDescendantOf(plot) then
+                        out[#out + 1] = item
+                    end
+                end
             end
         end
-        for _, item in ipairs(models) do out[#out + 1] = item end
     end
+
     F.brainrotCache = { items = out, expires = os.clock() + (IsMobile and 0.6 or 0.2) }
     return snapshot(out)
 end
@@ -10435,110 +10523,289 @@ function F.semiSync()
     F.setGiantPotion(F.cfg("potionEnabled") and HubConfig.giantPotionEnabled ~= false)
     F.setSemiTP(U.get("semiInstant", false))
 end
--- DatShawn potion-on-grab timing: manual/native holds at 90%, callback grabs before trigger.
+-- Auto Potion on Grab: integrated port of the user-supplied Auto Potion module.
+-- It shares the Hub's existing toggle/status row and does not create a second UI.
 do
-    local S = { alive = true, enabled = false, requests = {}, nextPotionAt = 0 }
+    if type(FUNHUB_ENV.__FUNHUB_AutoPotionCleanup) == "function" then
+        pcall(FUNHUB_ENV.__FUNHUB_AutoPotionCleanup)
+    end
+
+    local S = {
+        alive = true,
+        enabled = false,
+        busy = false,
+        requests = {},
+        lastUse = 0,
+        nextUseAt = 0,
+        equipDelay = 0.10,
+        potionCooldown = 2,
+        grabThrottle = 5,
+        holdPercent = 0.40,
+        holdEndGrace = 0.20,
+    }
     F.autoPotion = S
-    function S.clear()
-        table.clear(S.requests) -- invalidates delayed equips as well as timers
+
+    local function promptPosition(prompt)
+        local parent = prompt and prompt.Parent
+        if not parent then return nil end
+        if parent:IsA("Attachment") then return parent.WorldPosition end
+        if parent:IsA("BasePart") then return parent.Position end
+        local attachment = prompt:FindFirstAncestorWhichIsA("Attachment")
+        if attachment then return attachment.WorldPosition end
+        local part = prompt:FindFirstAncestorWhichIsA("BasePart")
+        return part and part.Position or nil
     end
+
     function S.isSteal(prompt)
-        return prompt and prompt.Parent and prompt:IsA("ProximityPrompt") and prompt.Enabled
-            and tostring(prompt.ActionText):gsub("<[^>]+>", ""):lower():match("^%s*(.-)%s*$") == "steal"
+        return prompt ~= nil and prompt.Parent ~= nil and prompt:IsA("ProximityPrompt")
+            and prompt.Enabled == true
+            and tostring(prompt.ActionText or ""):gsub("<[^>]+>", ""):lower():match("^%s*(.-)%s*$") == "steal"
     end
+
+    function S.clear()
+        for prompt, record in pairs(S.requests) do
+            record.cancelled = true
+            if not record.running then S.requests[prompt] = nil end
+        end
+    end
+
     function S.inRange(record)
-        local root = record.char and record.char:FindFirstChild("HumanoidRootPart")
-        local parent = record.prompt.Parent
-        local position = parent and (parent:IsA("Attachment") and parent.WorldPosition
-            or (parent:IsA("BasePart") and parent.Position))
-        return root and position and (root.Position - position).Magnitude <= record.range
+        local char = record and record.character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local position = promptPosition(record and record.prompt)
+        return root ~= nil and position ~= nil
+            and (root.Position - position).Magnitude <= (record.range or 10)
     end
-    function S.valid(record)
-        local char = LP.Character
+
+    function S.valid(record, allowBriefHoldEnd)
+        if not S.alive or not S.enabled or not FUNHUB_ALIVE() or not record or record.cancelled then
+            return false
+        end
+        local prompt = record.prompt
+        local tracked = prompt and S.requests[prompt] == record
+        local justEnded = allowBriefHoldEnd and record.holdEndedAt ~= nil
+            and os.clock() - record.holdEndedAt <= S.holdEndGrace
+        if not tracked and not justEnded then return false end
+        if os.clock() > (record.expires or 0) then return false end
+
+        local char = player.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        return S.alive and S.enabled and FUNHUB_ALIVE() and S.requests[record.prompt] == record
-            and not record.cancelled and char ~= nil and char == record.char and char.Parent ~= nil and hum and hum.Health > 0
-            and not isStealBoostLive() and not FUNHUBFx.backgroundPaused()
-            and S.isSteal(record.prompt) and (not record.ctx or (record.ctx.source ~= "Semi TP"
-                and not record.ctx.semiSource and FUNHUBHold.valid(record.ctx)))
+        if not (char and char == record.character and char.Parent and hum and hum.Health > 0) then
+            return false
+        end
+        if FUNHUBFx.backgroundPaused() or _G.FUNHUB_SemiTP_ResetBusy then return false end
+        if not S.isSteal(prompt) then return false end
+
+        -- Auto Grab may set Stealing before its custom prompt callback completes.
+        -- Only reject the already-carrying state for an ordinary/manual prompt.
+        if not record.customCallback and isStealBoostLive() then return false end
+        if record.context then
+            local ctx = record.context
+            if ctx.source == "Semi TP" or ctx.semiSource or not FUNHUBHold.valid(ctx) then return false end
+        end
+        return S.inRange(record)
     end
+
+    function S.finish(record)
+        record.running, record.finished = false, true
+        S.busy = false
+        potionState.busy = false
+        if record and record.prompt and S.requests[record.prompt] == record then
+            S.requests[record.prompt] = nil
+        end
+    end
+
     function S.use(record)
-        if record.running or record.finished or not S.valid(record) or not S.inRange(record) then return end
-        if potionState.confirmEffect(record.char) then record.finished = true return end
-        if potionState.busy or os.clock() < S.nextPotionAt
-            or os.clock() - potionState.lastUse < potionState.timing.cooldown then return end
-        if not potionState.find("Giant Potion", record.char) then
-            record.finished = true
-            potionState.status = "Giant Potion missing from backpack"
+        if not record or record.running or record.finished or not S.valid(record, false) then return end
+        if potionState.confirmEffect(record.character) then
+            potionState.status = "Giant Potion already active"
+            S.finish(record)
             return
         end
+
+        local now = os.clock()
+        if S.busy or potionState.busy or now < S.nextUseAt
+            or now - (potionState.lastUse or 0) < S.potionCooldown then
+            return
+        end
+
+        local potion = potionState.find("Giant Potion", record.character)
+        if not potion or not potion:IsA("Tool") then
+            potionState.status = "Giant Potion not found"
+            S.finish(record)
+            return
+        end
+
         record.running = true
+        S.busy = true
+        potionState.busy = true
         task.spawn(function()
-            local ok, used = pcall(FUNHUBAutoPotion, { autoSteal = true, onGrab = true,
-                valid = function() return S.valid(record) and S.inRange(record) end })
-            record.running, record.finished = false, true
-            if ok and used == true then
-                S.nextPotionAt = os.clock() + 5 -- supplied grab bridge throttle
-                potionState.confirmEffect(record.char)
-            elseif not ok then warn("[FUNHUB potion on grab] " .. tostring(used)) end
+            local ok, err = pcall(function()
+                local char = record.character
+                local hum = char and char:FindFirstChildOfClass("Humanoid")
+                local backpack = player:FindFirstChildOfClass("Backpack") or player:FindFirstChild("Backpack")
+                if not (hum and hum.Health > 0 and backpack and S.valid(record, true)) then return end
+
+                potionState.status = "Equipping Giant Potion"
+                if potion.Parent ~= char then
+                    hum:EquipTool(potion)
+                    task.wait(S.equipDelay)
+                end
+
+                if not S.valid(record, true) or potion.Parent ~= char or potion.Enabled == false then
+                    potionState.status = "Potion cancelled; grab not ready"
+                    return
+                end
+
+                -- Reserve both the shared cooldown and the 5s grab throttle before Activate.
+                potionState.lastUse = os.clock()
+                S.lastUse = potionState.lastUse
+                S.nextUseAt = S.lastUse + S.grabThrottle
+                potionState.status = "Using Giant Potion"
+                potionState.observe(char)
+                potion:Activate()
+
+                -- Keep the Potion equipped briefly, matching the attached module.
+                task.wait(0.15)
+                if player.Character == char then
+                    if potionState.confirmEffect(char) then
+                        potionState.status = "Giant Potion active"
+                    else
+                        potionState.status = "Potion activated; waiting for effect"
+                    end
+                end
+            end)
+
+            S.finish(record)
+            if not ok then
+                potionState.status = "Potion activation error"
+                warn("[FUNHUB Auto Potion] " .. tostring(err))
+            end
         end)
     end
-    function S.newRecord(prompt, ctx)
-        local duration = ctx and ctx.holdDuration or math.max(0, tonumber(prompt.HoldDuration) or 1.3)
-        local record = { prompt = prompt, char = LP.Character, ctx = ctx,
-            range = math.min(tonumber(prompt.MaxActivationDistance) or 10, ctx and ctx.range or 10),
-            fireAt = os.clock() + duration * 0.9,
-            expires = ctx and ctx.windowEnd or (os.clock() + duration + 2),
-            running = false, finished = false }
+
+    function S.startRecord(prompt, customCallback, durationOverride, directNotify, context)
+        customCallback = customCallback == true
+        directNotify = directNotify == true
+        if not S.enabled or not S.isSteal(prompt) or FUNHUBFx.backgroundPaused() then return false end
+        if not customCallback and isStealBoostLive() then return false end
+
+        local existing = S.requests[prompt]
+        if existing and not existing.cancelled and not existing.finished then
+            return false
+        end
+
+        local character = player.Character
+        local hum = character and character:FindFirstChildOfClass("Humanoid")
+        local root = character and character:FindFirstChild("HumanoidRootPart")
+        local position = promptPosition(prompt)
+        if not (character and hum and hum.Health > 0 and root and position) then return false end
+
+        local range = math.min(tonumber(context and context.range) or tonumber(prompt.MaxActivationDistance) or 10, 10)
+        if (root.Position - position).Magnitude > range then return false end
+
+        local duration = tonumber(durationOverride)
+            or math.max(0, tonumber(prompt.HoldDuration) or 1.3)
+        duration = math.clamp(duration, 0.15, 5)
+        local now = os.clock()
+        local record = {
+            prompt = prompt,
+            character = character,
+            context = context,
+            customCallback = customCallback,
+            directNotify = directNotify,
+            range = range,
+            fireAt = now + duration * S.holdPercent,
+            expires = tonumber(context and context.windowEnd) or (now + duration + 0.75),
+            running = false,
+            finished = false,
+            cancelled = false,
+        }
         S.requests[prompt] = record
-        return record
+
+        task.delay(math.max(0, record.fireAt - os.clock()), function()
+            if S.alive and S.requests[prompt] == record then S.use(record) end
+        end)
+        return true
     end
+
+    -- Bridge for AutoGrab implementations that don't emit ProximityPrompt hold events.
+    S.notifyGrab = function(prompt, holdDuration)
+        return S.startRecord(prompt, true, holdDuration or 1.3, true, nil)
+    end
+    FUNHUB_ENV.__FUNHUB_AutoPotionNotifyGrab = S.notifyGrab
+
     function S.onHold(ctx)
         if not S.enabled or not ctx or not S.isSteal(ctx.prompt) or ctx.semiSource
             or ctx.source == "Semi TP" or FUNHUBFx.backgroundPaused() then return end
-        local record = S.newRecord(ctx.prompt, ctx)
-        if ctx.native then
-            task.delay(math.max(0, record.fireAt - os.clock()), function() S.use(record) end)
+        S.startRecord(ctx.prompt, ctx.native ~= true, ctx.holdDuration, true, ctx)
+    end
+
+    function S.clearRecord(prompt)
+        local record = prompt and S.requests[prompt]
+        if not record then return end
+        if record.running then
+            record.holdEndedAt = os.clock()
+        else
+            record.cancelled = true
+            S.requests[prompt] = nil
         end
     end
+
     function S.cancelContext(ctx)
         local record = ctx and S.requests[ctx.prompt]
-        if record and record.ctx == ctx then S.requests[ctx.prompt] = nil end
+        if record and record.context == ctx then
+            if record.running then record.holdEndedAt = os.clock()
+            else record.cancelled = true S.requests[ctx.prompt] = nil end
+        end
     end
+
     function S.beforeTrigger(ctx)
         if not S.enabled or not ctx or ctx.semiSource or ctx.source == "Semi TP"
             or FUNHUBFx.backgroundPaused() or not S.isSteal(ctx.prompt) then return true end
         local record = S.requests[ctx.prompt]
-        if not record or record.ctx ~= ctx then record = S.newRecord(ctx.prompt, ctx) end
+        if not record then
+            if os.clock() < S.nextUseAt or potionState.confirmEffect(ctx.character) then return true end
+            S.startRecord(ctx.prompt, ctx.native ~= true, ctx.holdDuration, true, ctx)
+            record = S.requests[ctx.prompt]
+        elseif record.context ~= ctx then
+            return true
+        end
+        if not record then return true end
         if ctx.commitUntil then record.expires = math.max(record.expires, ctx.commitUntil + 0.05) end
-        if not S.valid(record) or not S.inRange(record) then return true end
+        if not S.valid(record, true) then return true end
         record.gateAt = record.gateAt or os.clock()
         S.use(record)
         if record.running then
             if os.clock() - record.gateAt < 0.45 then return false end
-            record.cancelled = true -- a late equip must not drink after the grab
+            record.cancelled = true
         end
-        return true -- missing gear/cooldown must never block the grab
+        return true -- Potion inventory/cooldown never blocks the actual grab.
     end
+
     FUNHUBHold.onAutoPotionHold = S.onHold
     FUNHUBHold.onAutoPotionCancel = S.cancelContext
     FUNHUBHold.beforeAutoPotionTrigger = S.beforeTrigger
+
     function F.autoPotionSync()
-        local enabled = U.get("autoPotionOnSteal", false) == true and not FUNHUBFx.backgroundPaused()
+        local enabled = U.get("autoPotionOnSteal", true) == true and not FUNHUBFx.backgroundPaused()
         if enabled ~= S.enabled then S.clear() end
         S.enabled = enabled
     end
+
+    -- ProximityPromptService supplies playerWhoTriggered on every input type.
+    -- Preserve the local-player check; the custom AutoGrab bridge covers callback holds.
     U.on(PPS.PromptButtonHoldBegan, function(prompt, who)
         if (who ~= nil and who ~= LP) or not S.isSteal(prompt) then return end
-        if S.enabled and not isStealBoostLive() and not FUNHUBFx.backgroundPaused() then
-            local ctx = FUNHUBHold.normalContext or FUNHUBHold.publicContext
-            local record = S.requests[prompt]
-            if not (record and record.ctx and record.ctx == ctx) then
-                record = S.newRecord(prompt, nil)
-                task.delay(math.max(0, record.fireAt - os.clock()), function() S.use(record) end)
+        local context = FUNHUBHold.normalContext or FUNHUBHold.publicContext
+        if S.enabled and not FUNHUBFx.backgroundPaused() then
+            local existing = S.requests[prompt]
+            if not (existing and context and existing.context == context) then
+                S.startRecord(prompt, false, prompt.HoldDuration, false, nil)
             end
         end
-        -- Keep the separate ragdoll option's hold timing.
+
+        -- Retain the existing optional ragdoll timing, independent of Auto Potion.
         if U.get("autoRagTech", false) then
             local char = LP.Character
             task.delay(math.max(0, (tonumber(prompt.HoldDuration) or 1) - 0.1), function()
@@ -10547,32 +10814,43 @@ do
             end)
         end
     end)
+
     local function endManual(prompt, who)
         if who ~= nil and who ~= LP then return end
-        local record = S.requests[prompt]
-        if record and (not record.ctx or record.ctx.native) then S.requests[prompt] = nil end
+        S.clearRecord(prompt)
     end
     U.on(PPS.PromptButtonHoldEnded, endManual)
     U.on(PPS.PromptTriggered, endManual)
-    U.on(PPS.PromptHidden, function(prompt)
-        local record = S.requests[prompt]
-        if record and not record.ctx then S.requests[prompt] = nil end
-    end)
+    U.on(PPS.PromptHidden, function(prompt) S.clearRecord(prompt) end)
     U.on(LP.CharacterRemoving, S.clear)
     U.on(LP.CharacterAdded, S.clear)
     U.on(RunService.Heartbeat, function()
         if not S.alive or not FUNHUB_ALIVE() then S.clear() return end
+        local now = os.clock()
         for prompt, record in pairs(S.requests) do
-            if not S.valid(record) or os.clock() > record.expires then S.requests[prompt] = nil end
+            if record.cancelled or now > record.expires or not prompt.Parent then
+                if not record.running then S.requests[prompt] = nil end
+            end
         end
     end)
-    R.cleanup[#R.cleanup + 1] = function()
+
+    function S.cleanup()
+        if not S.alive then return end
         S.alive, S.enabled = false, false
         S.clear()
         if FUNHUBHold.onAutoPotionHold == S.onHold then FUNHUBHold.onAutoPotionHold = nil end
         if FUNHUBHold.onAutoPotionCancel == S.cancelContext then FUNHUBHold.onAutoPotionCancel = nil end
         if FUNHUBHold.beforeAutoPotionTrigger == S.beforeTrigger then FUNHUBHold.beforeAutoPotionTrigger = nil end
+        if FUNHUB_ENV.__FUNHUB_AutoPotionNotifyGrab == S.notifyGrab then
+            FUNHUB_ENV.__FUNHUB_AutoPotionNotifyGrab = nil
+        end
+        if FUNHUB_ENV.__FUNHUB_AutoPotionCleanup == S.cleanup then
+            FUNHUB_ENV.__FUNHUB_AutoPotionCleanup = nil
+        end
     end
+    FUNHUB_ENV.__FUNHUB_AutoPotionCleanup = S.cleanup
+    R.cleanup[#R.cleanup + 1] = S.cleanup
+    F.autoPotionSync()
 end
 
 local moreSet = U.sub("More Settings", "more")
@@ -10670,7 +10948,7 @@ local function makePotionModeButton(label, xScale, mode)
     b.AutoButtonColor = false
     U.round(b, 7)
     U.stroke(b, 1)
-    U.on(b.MouseButton1Click, function() setPotionMode(mode) end)
+    U.on(b.Activated, function() setPotionMode(mode) end)
     return b
 end
 local potionNormalButton = makePotionModeButton("USE NORMAL", 0, "NORMAL")
@@ -10685,7 +10963,7 @@ local function refreshPotionMode()
 end
 R.rows[#R.rows + 1] = refreshPotionMode
 refreshPotionMode()
-U.toggle(potionWin.card, "Auto Potion on Grab", acOpt("autoPotionOnSteal", false, F.autoPotionSync))
+U.toggle(potionWin.card, "Auto Potion on Grab", acOpt("autoPotionOnSteal", true, F.autoPotionSync))
 
 
 
@@ -11408,7 +11686,7 @@ end
 do
     local pg = PAGES.Stealing
     local c = U.card(pg, "AUTO STEAL")
-    U.toggle(c, "Auto Potion on Grab", { get = function() return U.get("autoPotionOnSteal", false) end,
+    U.toggle(c, "Auto Potion on Grab", { get = function() return U.get("autoPotionOnSteal", true) end,
         set = function(v) U.set("autoPotionOnSteal", v) HubConfig.funhub.autoPotionOnSteal = v F.autoPotionSync() end })
     U.toggle(c, "Potion Speed", { get = function() return U.get("speedGiant", true) end,
         set = function(v) U.set("speedGiant", v) F.speedSync() end,
@@ -11419,7 +11697,7 @@ do
     potionStatusLabel.Size = UDim2.fromScale(1, 1)
     potionStatusLabel.TextTruncate = Enum.TextTruncate.AtEnd
     R.rows[#R.rows + 1] = function()
-        local status = U.get("autoPotionOnSteal", false)
+        local status = U.get("autoPotionOnSteal", true)
             and (FUNHUBFx.backgroundPaused() and "Paused" or potionState.status) or "Auto use off"
         potionStatusLabel.Text = "Potion: " .. status
     end
@@ -11430,7 +11708,7 @@ do
         tip = "Nearest brainrot using the supplied grab timing. Auto Potion on Grab drinks just before pickup." })
     U.toggle(c, "Anti Delivery Failed", { get = function() return U.get("antiDeliveryFailed", false) end,
         set = function(v) U.set("antiDeliveryFailed", v) F.movementSync() end,
-        tip = "Slows giant carry movement to 15 only inside your own base delivery zone. Your regular speed stays active everywhere else." })
+        tip = "Slows Giant carry movement to 15 studs/s from 10 studs outside your own DeliveryHitbox perimeter. Other bases are ignored." })
     U.toggle(c, "Delivery ESP", { get = function() return U.get("delivery", false) end,
         set = F.setDeliveryESP, dots = F.openDeliveryESPSettings,
         tip = "Your delivery zone through walls, distance and an off-screen guide. Works independently of Base ESP." })
@@ -11729,7 +12007,7 @@ function F.actionButton(text, fn, keyName, getLabel)
         if not ok then F.actionNotice(text, tostring(err)) end
     end
     show()
-    U.on(b.MouseButton1Click, run)
+    U.on(b.Activated, run)
     binds[bindName] = run
     U.on(b.MouseButton2Click, function()
         if U.beginBinding(bindName, show) then pcall(show) end
@@ -12216,7 +12494,7 @@ function F.renderExplore()
             b.AnchorPoint = Vector2.new(pos.X.Scale, 0)
             b.Position = pos b.Size = UDim2.fromOffset(w, 18)
             U.round(b, 10)
-            b.MouseButton1Click:Connect(function() pcall(fn, b) end)
+            b.Activated:Connect(function() pcall(fn, b) end)
             return b
         end
         small("♥ " .. tostring(it.likes or 0), UDim2.new(0, 11, 1, -23), 52, function(b) it.likes = (it.likes or 0) + 1 b.Text = "♥ " .. it.likes saveProfiles() end)
@@ -12417,7 +12695,7 @@ do
         b.BackgroundTransparency = 0
         b.BackgroundColor3 = C.ELEM
         U.round(b, 8)
-        b.MouseButton1Click:Connect(function()
+        b.Activated:Connect(function()
             local _, _, hrp = F.char()
             if not hrp then return end
             local plots = Workspace:FindFirstChild("Plots")
@@ -12570,7 +12848,7 @@ do
     menu.Position, menu.Size = UDim2.new(1, -62, 0, 0), UDim2.fromOffset(30, 30)
     local off = U.text("TextButton", MYBASE, "×", 20, WB, C.DIM, Enum.TextXAlignment.Center)
     off.Position, off.Size = UDim2.new(1, -32, 0, 0), UDim2.fromOffset(32, 32)
-    off.MouseButton1Click:Connect(function() F.setLeaveTimer(false) end)
+    off.Activated:Connect(function() F.setLeaveTimer(false) end)
     local popup = U.popup("Leave Timer", "baseLeave")
     F.closeBaseLeave = function()
         if U.windowOpen(popup.f) then U.showWindow(popup.f, false) end
@@ -12599,7 +12877,7 @@ do
             math.clamp(pos.Y, 4, math.max(4, height - popup.f.Size.Y.Offset - 4)))
         U.showWindow(popup.f, true)
     end
-    menu.MouseButton1Click:Connect(F.openBaseLeave)
+    menu.Activated:Connect(F.openBaseLeave)
     U.drag(MYBASE, MYBASE, "mybase", nil, F.openBaseLeave)
     U.on(MYBASE.InputBegan, function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton2 then F.openBaseLeave() end
@@ -12651,7 +12929,7 @@ do
     U.tgrad(t)
     local x = U.text("TextButton", hd, "X", 12, WB, C.DIM, Enum.TextXAlignment.Center)
     x.Position = UDim2.new(1, -34, 0, 6) x.Size = UDim2.fromOffset(24, 24)
-    x.MouseButton1Click:Connect(function() U.showWindow(AS, false, "adminSpamOpen") for _, f in ipairs(R.rows) do pcall(f) end end)
+    x.Activated:Connect(function() U.showWindow(AS, false, "adminSpamOpen") for _, f in ipairs(R.rows) do pcall(f) end end)
     U.drag(hd, AS, "adminspam")
     U.resizer(AS, 260, 200, "adminspam")
     local body = new("Frame", { Position = UDim2.fromOffset(10, 36), Size = UDim2.new(1, -20, 1, -46),
@@ -12688,13 +12966,13 @@ do
             b.BackgroundTransparency = 0
             U.round(b, 4)
             bs[n] = b
-            b.MouseButton1Click:Connect(function() assign(cmd, n) paint() end)
+            b.Activated:Connect(function() assign(cmd, n) paint() end)
         end
         paint()
         R.rows[#R.rows + 1] = paint
     end
     local layoutPanel = function() end
-    cfgBtn.MouseButton1Click:Connect(function()
+    cfgBtn.Activated:Connect(function()
         cfgList.Visible = not cfgList.Visible
         cfgBtn.Text = cfgList.Visible and "Configure Commands  ^" or "Configure Commands  v"
         layoutPanel()
@@ -12772,7 +13050,7 @@ do
             action.Size = UDim2.fromOffset(48, 22)
             action.BackgroundTransparency, action.BackgroundColor3 = 0, C.ELEM
             U.round(action, 6) U.stroke(action, 1)
-            action.MouseButton1Click:Connect(function()
+            action.Activated:Connect(function()
                 if FUNHUBUI.bindingInput or FUNHUBKeys.blocked() then return end
                 F.spamCmds(U.get(mode == 1 and "spam1Cmds" or "spam2Cmds",
                     mode == 1 and F.SPAM1_DEF or F.SPAM2_DEF), record.player, label)
@@ -12876,7 +13154,7 @@ do
     F.priorityTitle = t
     local x = U.text("TextButton", hd, "X", 14, WB, C.DIM, Enum.TextXAlignment.Center)
     x.Position = UDim2.new(1, -36, 0, 0) x.Size = UDim2.fromOffset(36, 36)
-    x.MouseButton1Click:Connect(function() PRI.Visible = false end)
+    x.Activated:Connect(function() PRI.Visible = false end)
     U.drag(hd, PRI, "priority")
     priList = U.scroller(PRI, UDim2.fromOffset(0, 36), UDim2.new(1, 0, 1, -36), 8, 6)
     U.resizer(PRI, 260, 200, "priority")
@@ -12920,10 +13198,17 @@ function F.renderPriority()
     local saved = F.priorityList and F.priorityList() or AC.priority
     for index, name in ipairs(saved) do ranks[name] = index end
     for _, item in ipairs(F.brainrots()) do
-        local group = groups[item.name]
-        if not group then group = { name = item.name, count = 0, gen = 0 } groups[item.name] = group end
-        group.count = group.count + 1
-        if not group.item or item.gen > group.gen then group.item, group.gen = item, item.gen end
+        if item.plot and isEnemyPlot(item.plot) then
+            local group = groups[item.name]
+            if not group then
+                group = { name = item.name, count = 0, gen = 0 }
+                groups[item.name] = group
+            end
+            group.count = group.count + 1
+            if not group.item or item.gen > group.gen then
+                group.item, group.gen = item, item.gen
+            end
+        end
     end
     for _, name in ipairs(saved) do
         if not groups[name] then groups[name] = { name = name, count = 0, gen = 0 } end
@@ -12964,7 +13249,7 @@ function F.renderPriority()
                 if F.invalidateAutoTarget then F.invalidateAutoTarget() end
                 F.renderPriority()
             end
-            hit.MouseButton1Click:Connect(function()
+            hit.Activated:Connect(function()
                 local at = table.find(AC.priority, record.name)
                 if at then table.remove(AC.priority, at) else AC.priority[#AC.priority + 1] = record.name end
                 changed()
@@ -12981,12 +13266,12 @@ function F.renderPriority()
             card.up.Position, card.up.Size = UDim2.new(1, -48, 0, 5), UDim2.fromOffset(42, 42)
             card.up.BackgroundTransparency, card.up.BackgroundColor3, card.up.ZIndex = 0, C.ELEM, 3
             U.round(card.up, 8)
-            card.up.MouseButton1Click:Connect(function() move(-1) end)
+            card.up.Activated:Connect(function() move(-1) end)
             card.dn = U.text("TextButton", frame, "Down", 11, WB, C.TEXT, Enum.TextXAlignment.Center)
             card.dn.Position, card.dn.Size = UDim2.new(1, -48, 0, 53), UDim2.fromOffset(42, 42)
             card.dn.BackgroundTransparency, card.dn.BackgroundColor3, card.dn.ZIndex = 0, C.ELEM, 3
             U.round(card.dn, 8)
-            card.dn.MouseButton1Click:Connect(function() move(1) end)
+            card.dn.Activated:Connect(function() move(1) end)
             priCards[key] = card
         end
         card.name, card.f.LayoutOrder = key, index
