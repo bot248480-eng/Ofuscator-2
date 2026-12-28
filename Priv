@@ -12288,6 +12288,123 @@ end, "act_spam_2")
 
 do
     local pg = PAGES.Misc
+
+    -- Floating square Quick Leave button. Its size, visibility, lock state and
+    -- normalized screen position are stored in the regular hub config.
+    local quickLeaveButton = U.text("TextButton", gui, "EXIT", 12, WB, C.WHITE, Enum.TextXAlignment.Center)
+    quickLeaveButton.Name = "QuickLeaveButton"
+    quickLeaveButton.AnchorPoint = Vector2.new(0.5, 0.5)
+    quickLeaveButton.BackgroundTransparency = 0.08
+    quickLeaveButton.BackgroundColor3 = C.A1
+    quickLeaveButton.BorderSizePixel = 0
+    quickLeaveButton.AutoButtonColor = false
+    quickLeaveButton.ZIndex = 200
+    quickLeaveButton.ClipsDescendants = true
+    U.bindTheme(quickLeaveButton, { BackgroundColor3 = C.A1 })
+    U.round(quickLeaveButton, 13)
+    U.stroke(quickLeaveButton, 1.8)
+    R.bg1[#R.bg1 + 1] = quickLeaveButton
+
+    local function quickLeaveViewport()
+        local camera = Workspace.CurrentCamera
+        return camera and camera.ViewportSize or Vector2.new(1280, 720)
+    end
+
+    local function quickLeaveDefaultPosition()
+        return IsMobile and 0.86 or 0.92, 0.56
+    end
+
+    local function quickLeavePositionValues()
+        local saved = U.get("quickLeavePosition", nil)
+        if type(saved) == "table" then
+            local x, y = tonumber(saved[1]), tonumber(saved[2])
+            if x and y and x == x and y == y then
+                return math.clamp(x, 0, 1), math.clamp(y, 0, 1)
+            end
+        end
+        return quickLeaveDefaultPosition()
+    end
+
+    local function quickLeaveApplyPosition()
+        local x, y = quickLeavePositionValues()
+        quickLeaveButton.Position = UDim2.new(x, 0, y, 0)
+    end
+
+    function F.quickLeaveRefresh()
+        local size = math.clamp(math.floor((tonumber(U.get("quickLeaveSize", 56)) or 56) + 0.5), 36, 100)
+        quickLeaveButton.Size = UDim2.fromOffset(size, size)
+        quickLeaveButton.TextSize = math.clamp(math.floor(size * 0.22), 10, 18)
+        quickLeaveButton.Visible = U.get("quickLeaveEnabled", true) ~= false
+        quickLeaveApplyPosition()
+    end
+
+    F.quickLeaveRefresh()
+
+    local draggingInput, moveConnection, endConnection
+    local dragStart, positionStart
+    local didDrag = false
+    local suppressClickUntil = 0
+
+    quickLeaveButton.InputBegan:Connect(function(input)
+        if input.UserInputType ~= MB1 and input.UserInputType ~= TOUCH then return end
+        if U.get("quickLeaveAnchored", false) == true then return end
+        if draggingInput then return end
+
+        draggingInput = input
+        dragStart = input.Position
+        local viewport = quickLeaveViewport()
+        positionStart = Vector2.new(
+            quickLeaveButton.Position.X.Scale + quickLeaveButton.Position.X.Offset / math.max(viewport.X, 1),
+            quickLeaveButton.Position.Y.Scale + quickLeaveButton.Position.Y.Offset / math.max(viewport.Y, 1)
+        )
+        didDrag = false
+
+        if moveConnection then moveConnection:Disconnect() moveConnection = nil end
+        moveConnection = connectPointerMoved(input, function(pointerPosition)
+            if draggingInput ~= input then return end
+            local delta = pointerPosition - dragStart
+            if not didDrag and delta.Magnitude >= 5 then didDrag = true end
+            if not didDrag then return end
+
+            local view = quickLeaveViewport()
+            local halfX = quickLeaveButton.AbsoluteSize.X * 0.5 / math.max(view.X, 1)
+            local halfY = quickLeaveButton.AbsoluteSize.Y * 0.5 / math.max(view.Y, 1)
+            local x = math.clamp(positionStart.X + delta.X / math.max(view.X, 1), halfX, 1 - halfX)
+            local y = math.clamp(positionStart.Y + delta.Y / math.max(view.Y, 1), halfY, 1 - halfY)
+            quickLeaveButton.Position = UDim2.new(x, 0, y, 0)
+        end)
+
+        if endConnection then endConnection:Disconnect() end
+        endConnection = input.Changed:Connect(function()
+            if input.UserInputState ~= Enum.UserInputState.End
+                and input.UserInputState ~= Enum.UserInputState.Cancel then return end
+            if moveConnection then moveConnection:Disconnect() moveConnection = nil end
+            if endConnection then endConnection:Disconnect() end
+            endConnection = nil
+            draggingInput = nil
+            if didDrag then
+                suppressClickUntil = os.clock() + 0.25
+                U.set("quickLeavePosition", {
+                    quickLeaveButton.Position.X.Scale,
+                    quickLeaveButton.Position.Y.Scale,
+                })
+            end
+        end)
+    end)
+
+    quickLeaveButton.Activated:Connect(function()
+        if os.clock() < suppressClickUntil then return end
+        -- Kick disconnects this client from the current server immediately.
+        pcall(function() LocalPlayer:Kick("Quick Leave") end)
+    end)
+
+    R.cleanup[#R.cleanup + 1] = function()
+        if moveConnection then moveConnection:Disconnect() moveConnection = nil end
+        if endConnection then endConnection:Disconnect() endConnection = nil end
+        draggingInput = nil
+    end
+    R.rows[#R.rows + 1] = F.quickLeaveRefresh
+
     F.quickGrabControls(pg)
     local c = U.card(pg)
     U.toggle(c, "Actions", { get = function() return ACT.Visible end, set = function(v) U.showWindow(ACT, v, "actions") end,
@@ -12370,6 +12487,30 @@ do
     U.toggle(c, "FPS Optimizer", chipOpt("fpsOptimizerEnabled"))
     U.button(c, "Reset Config", function() F.resetConfig() end)
     U.button(c, "Panic (Unload Hub)", function() F.panic() end)
+
+    c = U.card(pg, "QUICK LEAVE")
+    U.toggle(c, "Show Quick Leave Button", {
+        get = function() return U.get("quickLeaveEnabled", true) end,
+        set = function(v) U.set("quickLeaveEnabled", v) F.quickLeaveRefresh() end,
+    })
+    U.toggle(c, "Anchor Button (Lock Position)", {
+        get = function() return U.get("quickLeaveAnchored", false) end,
+        set = function(v) U.set("quickLeaveAnchored", v) end,
+        tip = "When enabled, the square stays in place. Turn it off to drag the button anywhere on screen.",
+    })
+    U.slider(c, "Button Size", 36, 100, 2,
+        function() return U.get("quickLeaveSize", 56) end,
+        function(v) U.set("quickLeaveSize", v) F.quickLeaveRefresh() end)
+    U.button(c, "Reset Button Position", function()
+        AC.quickLeavePosition = nil
+        saveHubConfig()
+        F.quickLeaveRefresh()
+    end)
+    local quickLeaveHint = U.row(c, 30)
+    local quickLeaveHintText = U.text("TextLabel", quickLeaveHint,
+        "Drag the square to move it. Tap it to leave this server.", 10, WR, C.DIM)
+    quickLeaveHintText.Size = UDim2.new(1, 0, 1, 0)
+    quickLeaveHintText.TextWrapped = true
 end
 
 local PROFILE_FILE = "FUNHUB_Profiles.json"
@@ -14964,6 +15105,7 @@ function F.resetConfig()
     U.applyBackgroundPalette(true)
     U.refreshBackgrounds()
     U.applyPanelScales()
+    if F.quickLeaveRefresh then F.quickLeaveRefresh() end
     saveHubConfig()
     U.notify("Reset Config", "Hub settings are back to default")
 end
