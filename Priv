@@ -7120,7 +7120,7 @@ do
         return false
     end
     function S.release()
-        -- Do not leave the 15-stud Anti Delivery velocity latched after leaving
+        -- Do not leave the 15-stud/s Anti Delivery velocity latched after leaving
         -- the 10-stud approach area, disabling the toggle, or respawning.
         if S.mode == "Delivery" and S.root and S.root.Parent then
             local velocity = S.root.AssemblyLinearVelocity
@@ -7220,7 +7220,7 @@ do
         end
     end
     -- Exact profile movement from the supplied controller. This function owns
-    -- Normal / Carry / Cloak and the 10-stud Delivery approach on each physics step.
+    -- Normal / Carry / Cloak and the 10-stud Delivery approach at 15 studs/s on each physics step.
     function S.applyPotionProfile()
         if S.stopped or not FUNHUB_ALIVE() then return end
         local char = player.Character
@@ -8017,6 +8017,26 @@ HubConfig.funhub = AC
 AC.pos = type(AC.pos) == "table" and AC.pos or {}
 AC.keys = type(AC.keys) == "table" and AC.keys or {}
 FUNHUBKeys.migrate()
+
+-- Priority is server-session data, not a permanent saved preference.
+-- Clear selected brainrots when the player joins a different server, while
+-- preserving the list if the UI script is simply re-executed in the same server.
+do
+    local placeId = tostring(game.PlaceId or 0)
+    local jobId = tostring(game.JobId or "")
+    if jobId ~= "" then
+        local serverKey = placeId .. ":" .. jobId
+        if AC.priorityServerKey ~= serverKey then
+            AC.priority = {}
+            AC.priorityServerKey = serverKey
+            saveHubConfig()
+        end
+    else
+        -- Studio/local sessions may not expose a JobId; do not erase data on
+        -- every script execution when no stable server identifier is available.
+        AC.priority = type(AC.priority) == "table" and AC.priority or {}
+    end
+end
 
 AC.size = type(AC.size) == "table" and AC.size or {}
 for _, oldKey in ipairs({ "sub_semi", "sub_semiPicker", "sub_semimore", "sub_grappleSemi" }) do AC.size[oldKey] = nil end
@@ -15140,7 +15160,7 @@ if PROF.autoload and PROF.autoload ~= "None" and PROF.list[PROF.autoload] and no
     ENV.__FHAutoloaded = true
     task.defer(function() F.applySnapshot(PROF.list[PROF.autoload]) PROF.active = PROF.autoload end)
 end
-U.notify("Loaded", "Left Ctrl toggles the menu. Right-click buttons to set keybinds.", 5)
+-- Startup "Loaded" toast removed; the main UI opens without a popup.
 print("[FUNHUB] loaded")
 
 -- Recover paused/missing locomotion without stopping carry or tool animations.
