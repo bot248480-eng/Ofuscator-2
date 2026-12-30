@@ -7065,7 +7065,7 @@ do
     }
     local lastMoveDir = Vector3.zero
     FUNHUBFx.motion = S
-    -- Anti Delivery: cap Giant carry movement at 15 studs/s from 10 studs outside
+    -- Anti Delivery: cap Giant carry movement at 12 studs/s from 10 studs outside
     -- the perimeter of the player's own DeliveryHitbox. Index streamed zones once.
     function S.clearDelivery()
         for _, link in ipairs(S.delivery.links) do link:Disconnect() end
@@ -7080,16 +7080,19 @@ do
         S.clearDelivery()
         S.delivery.plots = plots
         if not plots then return end
-        local function consider(part)
-            if part:IsA("BasePart") and part.Name == "DeliveryHitbox" then
-                S.delivery.parts[part] = true
+        local function consider(object)
+            if object.Name == "DeliveryHitbox" and (object:IsA("BasePart") or object:IsA("Model")) then
+                S.delivery.parts[object] = true
             end
         end
         S.delivery.links[1] = plots.DescendantAdded:Connect(consider)
-        S.delivery.links[2] = plots.DescendantRemoving:Connect(function(part) S.delivery.parts[part] = nil end)
-        for _, part in ipairs(plots:GetDescendants()) do consider(part) end
+        S.delivery.links[2] = plots.DescendantRemoving:Connect(function(object)
+            S.delivery.parts[object] = nil
+        end)
+        for _, object in ipairs(plots:GetDescendants()) do consider(object) end
     end
     local DELIVERY_APPROACH_STUDS = 10
+    local ANTI_DELIVERY_SPEED = 12
     function S.inDelivery(root)
         local plots = S.delivery.plots
         if not (root and root.Parent and plots and plots.Parent) then return false end
@@ -7099,20 +7102,34 @@ do
         local owner = findMyBase()
         if not owner or not owner.Parent or not owner:IsDescendantOf(plots) then return false end
 
-        for part in pairs(S.delivery.parts) do
-            if not part.Parent or part.Name ~= "DeliveryHitbox" or not part:IsDescendantOf(owner) then
-                if not part.Parent or not part:IsDescendantOf(plots) then S.delivery.parts[part] = nil end
+        for object in pairs(S.delivery.parts) do
+            if not object.Parent or object.Name ~= "DeliveryHitbox" or not object:IsDescendantOf(owner) then
+                if not object.Parent or not object:IsDescendantOf(plots) then
+                    S.delivery.parts[object] = nil
+                end
             else
+                -- Resolve either a single-part hitbox or a Model hitbox. Some
+                -- mobile/streamed layouts expose the delivery zone as a Model.
+                local boxCFrame, boxSize
+                if object:IsA("BasePart") then
+                    boxCFrame, boxSize = object.CFrame, object.Size
+                elseif object:IsA("Model") then
+                    local ok, cf, size = pcall(function() return object:GetBoundingBox() end)
+                    if ok then boxCFrame, boxSize = cf, size end
+                end
+
                 -- Distance from the oriented hitbox's horizontal perimeter. The
                 -- 10-stud approach radius is measured outside the hitbox, not from
                 -- the plot center, and never includes another player's delivery.
-                local relative = part.CFrame:PointToObjectSpace(root.Position)
-                local half = part.Size * 0.5
-                if math.abs(relative.Y) <= half.Y + 6 then
-                    local dx = math.max(math.abs(relative.X) - half.X, 0)
-                    local dz = math.max(math.abs(relative.Z) - half.Z, 0)
-                    if (dx * dx + dz * dz) <= (DELIVERY_APPROACH_STUDS * DELIVERY_APPROACH_STUDS) then
-                        return true
+                if boxCFrame and boxSize then
+                    local relative = boxCFrame:PointToObjectSpace(root.Position)
+                    local half = boxSize * 0.5
+                    if math.abs(relative.Y) <= half.Y + 6 then
+                        local dx = math.max(math.abs(relative.X) - half.X, 0)
+                        local dz = math.max(math.abs(relative.Z) - half.Z, 0)
+                        if (dx * dx + dz * dz) <= (DELIVERY_APPROACH_STUDS * DELIVERY_APPROACH_STUDS) then
+                            return true
+                        end
                     end
                 end
             end
@@ -7120,7 +7137,7 @@ do
         return false
     end
     function S.release()
-        -- Do not leave the 15-stud/s Anti Delivery velocity latched after leaving
+        -- Do not leave the 12-stud/s Anti Delivery velocity latched after leaving
         -- the 10-stud approach area, disabling the toggle, or respawning.
         if S.mode == "Delivery" and S.root and S.root.Parent then
             local velocity = S.root.AssemblyLinearVelocity
@@ -7176,7 +7193,7 @@ do
         if carrying and FUNHUBFx.getSetting("antiDeliveryFailed", false) == true and not potionState.stopped then
             local root = char:FindFirstChild("HumanoidRootPart")
             if root and (root.Size.Y > 2.5 or potionState.isGiant(char)) and S.inDelivery(root) then
-                return 15, "Delivery"
+                return ANTI_DELIVERY_SPEED, "Delivery"
             end
         end
 
@@ -7220,7 +7237,7 @@ do
         end
     end
     -- Exact profile movement from the supplied controller. This function owns
-    -- Normal / Carry / Cloak and the 10-stud Delivery approach at 15 studs/s on each physics step.
+    -- Normal / Carry / Cloak and the 10-stud Delivery approach at 12 studs/s on each physics step.
     function S.applyPotionProfile()
         if S.stopped or not FUNHUB_ALIVE() then return end
         local char = player.Character
@@ -7362,7 +7379,16 @@ do
     end
     FUNHUB_ENV.__FHMovementCleanup = S.stop
     local function runMovementPhase(dt)
-        local ok, err = pcall(S.step, dt or 0)
+        local ok, err = pcall(function()
+            S.step(dt or 0)
+            -- Mobile fallback: always apply Anti Delivery from Heartbeat too.
+            -- Some phone executors do not reliably forward Pre/PostSimulation.
+            -- S.step selects Delivery first, so this cannot be overwritten by
+            -- the regular Carry/Normal speed profile in the same movement phase.
+            if not S.stopped and S.mode == "Delivery" then
+                S.applyPotionProfile()
+            end
+        end)
         if not ok then
             S.release()
             if not S.warned then
@@ -7374,26 +7400,27 @@ do
     -- Apply Normal / Carry / Cloak and Anti Delivery movement before and after
     -- physics so touch-joystick input is not overwritten between simulation steps.
     S.links[#S.links + 1] = RunService.Heartbeat:Connect(runMovementPhase)
-    S.links[#S.links + 1] = RunService.PreSimulation:Connect(function()
-        local ok, err = pcall(S.applyPotionProfile)
-        if not ok then
-            S.release()
-            if not S.warned then
-                S.warned = true
-                warn("[FUNHUB potion speed] " .. tostring(err))
-            end
+    local function connectPhysicsPhase(signalName)
+        local signalOk, signal = pcall(function() return RunService[signalName] end)
+        if not signalOk or not signal then return end
+        local connected, link = pcall(function()
+            return signal:Connect(function()
+                local ok, err = pcall(S.applyPotionProfile)
+                if not ok then
+                    S.release()
+                    if not S.warned then
+                        S.warned = true
+                        warn("[FUNHUB potion speed] " .. tostring(err))
+                    end
+                end
+            end)
+        end)
+        if connected and link then
+            S.links[#S.links + 1] = link
         end
-    end)
-    S.links[#S.links + 1] = RunService.PostSimulation:Connect(function()
-        local ok, err = pcall(S.applyPotionProfile)
-        if not ok then
-            S.release()
-            if not S.warned then
-                S.warned = true
-                warn("[FUNHUB potion speed] " .. tostring(err))
-            end
-        end
-    end)
+    end
+    connectPhysicsPhase("PreSimulation")
+    connectPhysicsPhase("PostSimulation")
     S.links[#S.links + 1] = player.CharacterRemoving:Connect(S.release)
     S.links[#S.links + 1] = player.CharacterAdded:Connect(S.release)
 end
@@ -11728,7 +11755,7 @@ do
         tip = "Nearest brainrot using the supplied grab timing. Auto Potion on Grab drinks just before pickup." })
     U.toggle(c, "Anti Delivery Failed", { get = function() return U.get("antiDeliveryFailed", false) end,
         set = function(v) U.set("antiDeliveryFailed", v) F.movementSync() end,
-        tip = "Slows Giant carry movement to 15 studs/s from 10 studs outside your own DeliveryHitbox perimeter. Other bases are ignored." })
+        tip = "Slows Giant carry movement to 12 studs/s from 10 studs outside your own DeliveryHitbox perimeter. Other bases are ignored." })
     U.toggle(c, "Delivery ESP", { get = function() return U.get("delivery", false) end,
         set = F.setDeliveryESP, dots = F.openDeliveryESPSettings,
         tip = "Your delivery zone through walls, distance and an off-screen guide. Works independently of Base ESP." })
@@ -15413,5 +15440,4 @@ do
 end
 
 end)()
-
 
