@@ -15849,7 +15849,7 @@ do
         if slotCleanup then pcall(slotCleanup) end
         local RS = game:GetService("RunService")
         local hui = gui
-        local C = LP
+        local plotPlayer = LP
         local Plots = workspace:FindFirstChild("Plots")
         if not Plots then return end
         local function cam() return workspace.CurrentCamera end
@@ -16020,7 +16020,7 @@ do
         end
 
         local function findCurrentPlot()
-            local char = C.Character
+            local char = plotPlayer.Character
             local hrp = char and char:FindFirstChild("HumanoidRootPart")
             if not hrp then return nil end
             local pos = hrp.Position
