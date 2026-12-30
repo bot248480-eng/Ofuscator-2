@@ -1,3 +1,7 @@
+-- Mobile startup diagnostics wrapper. The hub body remains unchanged except the
+-- Anti Delivery Failed speed value (12) and guarded PlayerGui startup path.
+(function()
+    local __FH_RUN_OK, __FH_RUN_ERROR = xpcall(function()
 -- NO NAME PURPLE: original game-specific functions and independent windows preserved.
 -- UI patch: Intruder Alarm removed; compact scrollable panels; integrated Normal/Carry/Cloak speed profiles.
 -- Run in the same compatible client executor/environment as the original source.
@@ -82,7 +86,10 @@ pcall(function()
     local platform = UserInputService:GetPlatform()
     platformIsMobile = platform == Enum.Platform.IOS or platform == Enum.Platform.Android
 end)
+local compactViewport = math.min(initialViewport.X, initialViewport.Y) <= 900
+    and math.max(initialViewport.X, initialViewport.Y) <= 1400
 local IsMobile = UserInputService.TouchEnabled == true or platformIsMobile
+    or compactViewport
     or (not UserInputService.MouseEnabled and math.min(initialViewport.X, initialViewport.Y) <= 900)
     or (initialViewport.X <= 820 and initialViewport.Y >= initialViewport.X)
 
@@ -8724,6 +8731,10 @@ local parentOK = pcall(function() gui.Parent = guiParent end)
 if not parentOK or not gui.Parent then
     pcall(function() gui.Parent = playerGui or safeGuiTarget end)
 end
+if IsMobile and playerGui then
+    pcall(function() gui.Parent = playerGui end)
+end
+pcall(function() gui.Enabled = true end)
 local root = new("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromOffset(1745, 960) }, gui)
 
 -- Track original purple-tinted colors so every current and future UI element follows the selected background palette.
@@ -17378,3 +17389,98 @@ end
 end)()
 
 
+
+    end, function(err)
+        return tostring(err)
+    end)
+
+    if not __FH_RUN_OK then
+        local __message = tostring(__FH_RUN_ERROR)
+        pcall(function() warn("[NoName Purple startup error] " .. __message) end)
+        pcall(function()
+            local __players = game:GetService("Players")
+            local __lp = __players.LocalPlayer
+            local __pg = __lp and (__lp:FindFirstChildOfClass("PlayerGui") or __lp:WaitForChild("PlayerGui", 5))
+            local __parent = __pg
+            if not __parent then
+                pcall(function() __parent = game:GetService("CoreGui") end)
+            end
+            if not __parent then return end
+            local __old = __parent:FindFirstChild("FUNHUB_Mobile_Startup_Error")
+            if __old then __old:Destroy() end
+
+            local __sg = Instance.new("ScreenGui")
+            __sg.Name = "FUNHUB_Mobile_Startup_Error"
+            __sg.ResetOnSpawn = false
+            __sg.IgnoreGuiInset = true
+            __sg.DisplayOrder = 32767
+            __sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+            __sg.Parent = __parent
+
+            local __panel = Instance.new("Frame")
+            __panel.Name = "ErrorPanel"
+            __panel.AnchorPoint = Vector2.new(0.5, 0.5)
+            __panel.Position = UDim2.fromScale(0.5, 0.5)
+            __panel.Size = UDim2.new(1, -24, 0, 290)
+            __panel.BackgroundColor3 = Color3.fromRGB(20, 13, 31)
+            __panel.BorderSizePixel = 0
+            __panel.Parent = __sg
+            local __corner = Instance.new("UICorner")
+            __corner.CornerRadius = UDim.new(0, 14)
+            __corner.Parent = __panel
+            local __stroke = Instance.new("UIStroke")
+            __stroke.Color = Color3.fromRGB(177, 105, 255)
+            __stroke.Thickness = 2
+            __stroke.Parent = __panel
+
+            local __title = Instance.new("TextLabel")
+            __title.BackgroundTransparency = 1
+            __title.Position = UDim2.fromOffset(12, 10)
+            __title.Size = UDim2.new(1, -54, 0, 28)
+            __title.Font = Enum.Font.GothamBold
+            __title.Text = "NO NAME PURPLE — STARTUP ERROR"
+            __title.TextColor3 = Color3.fromRGB(246, 239, 255)
+            __title.TextSize = 14
+            __title.TextXAlignment = Enum.TextXAlignment.Left
+            __title.Parent = __panel
+
+            local __close = Instance.new("TextButton")
+            __close.Position = UDim2.new(1, -38, 0, 8)
+            __close.Size = UDim2.fromOffset(28, 28)
+            __close.BackgroundColor3 = Color3.fromRGB(65, 35, 88)
+            __close.BorderSizePixel = 0
+            __close.Text = "X"
+            __close.TextColor3 = Color3.new(1, 1, 1)
+            __close.Font = Enum.Font.GothamBold
+            __close.TextSize = 13
+            __close.Parent = __panel
+            local __closeCorner = Instance.new("UICorner")
+            __closeCorner.CornerRadius = UDim.new(0, 8)
+            __closeCorner.Parent = __close
+            __close.Activated:Connect(function() __sg:Destroy() end)
+
+            local __body = Instance.new("TextLabel")
+            __body.BackgroundColor3 = Color3.fromRGB(11, 8, 18)
+            __body.BorderSizePixel = 0
+            __body.Position = UDim2.fromOffset(12, 48)
+            __body.Size = UDim2.new(1, -24, 1, -60)
+            __body.Font = Enum.Font.Code
+            __body.Text = "The script stopped while starting. Send this error text:\n\n" .. __message:sub(1, 2600)
+            __body.TextColor3 = Color3.fromRGB(235, 224, 249)
+            __body.TextSize = 11
+            __body.TextWrapped = true
+            __body.TextXAlignment = Enum.TextXAlignment.Left
+            __body.TextYAlignment = Enum.TextYAlignment.Top
+            __body.Parent = __panel
+            local __bodyCorner = Instance.new("UICorner")
+            __bodyCorner.CornerRadius = UDim.new(0, 9)
+            __bodyCorner.Parent = __body
+            local __padding = Instance.new("UIPadding")
+            __padding.PaddingLeft = UDim.new(0, 8)
+            __padding.PaddingRight = UDim.new(0, 8)
+            __padding.PaddingTop = UDim.new(0, 8)
+            __padding.PaddingBottom = UDim.new(0, 8)
+            __padding.Parent = __body
+        end)
+    end
+end)()
