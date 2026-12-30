@@ -1,4 +1,4 @@
-;(function()
+(function()
     local __FH_RUN_OK, __FH_RUN_ERROR = xpcall(function()
 -- Delta/mobile-safe executor environment lookup.
 local function __FHGetEnv()
