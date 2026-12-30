@@ -72,7 +72,19 @@ if not LocalPlayer then
 end
 local player = LocalPlayer
 
-local IsMobile = UserInputService.TouchEnabled
+-- Some mobile executors report TouchEnabled late or inconsistently. Use the
+-- active viewport as a conservative fallback so phones still receive the
+-- mobile layout even when the input capability flag is not ready at startup.
+local initialCamera = Workspace.CurrentCamera
+local initialViewport = initialCamera and initialCamera.ViewportSize or Vector2.new(1280, 720)
+local platformIsMobile = false
+pcall(function()
+    local platform = UserInputService:GetPlatform()
+    platformIsMobile = platform == Enum.Platform.IOS or platform == Enum.Platform.Android
+end)
+local IsMobile = UserInputService.TouchEnabled == true or platformIsMobile
+    or (not UserInputService.MouseEnabled and math.min(initialViewport.X, initialViewport.Y) <= 900)
+    or (initialViewport.X <= 820 and initialViewport.Y >= initialViewport.X)
 
 -- Touch input is delivered through TouchMoved on phones/tablets. Do not rely
 -- on InputChanged for touch: some mobile clients/executors do not forward it.
@@ -95,16 +107,25 @@ local function connectPointerMoved(pointer, callback)
     end)
 end
 
-local safeGuiTarget = nil
+-- PlayerGui is the most reliable ScreenGui host on iOS/mobile clients.
+-- A successful Folder-parent test against CoreGui does not guarantee that an
+-- injected ScreenGui will actually render there on every mobile executor.
+local playerGui = player:FindFirstChildOfClass("PlayerGui")
+    or player:WaitForChild("PlayerGui", 10)
 local successCore, _ = pcall(function()
     local test = Instance.new("Folder")
     test.Parent = CoreGui
     test:Destroy()
 end)
-safeGuiTarget = successCore and CoreGui or (player:WaitForChild("PlayerGui", 5) or player.PlayerGui)
+local safeGuiTarget = (IsMobile and playerGui) or (successCore and CoreGui) or playerGui or CoreGui
 
 local function getGuiParent()
-    if gethui then return gethui() end
+    if IsMobile then return playerGui or safeGuiTarget end
+    local getter = gethui
+    if type(getter) == "function" then
+        local ok, target = pcall(getter)
+        if ok and target then return target end
+    end
     return safeGuiTarget
 end
 
@@ -3672,7 +3693,11 @@ do
     local sampleVelocity = Vector3.zero
     local sampleAngularVelocity = Vector3.zero
     local connection = nil
-    local signal = RunService.PostSimulation or RunService.Heartbeat
+    -- PostSimulation is not exposed consistently by older mobile runtimes.
+    -- Probe it under pcall so a missing signal cannot abort the entire hub.
+    local signal
+    pcall(function() signal = RunService.PostSimulation end)
+    signal = signal or RunService.Heartbeat
 
     local HORIZONTAL_DELTA_MIN = 30
     local HORIZONTAL_SPEED_MIN = 45
@@ -7189,7 +7214,7 @@ do
     }
     local lastMoveDir = Vector3.zero
     FUNHUBFx.motion = S
-    -- Anti Delivery: cap Giant carry movement at 15 studs/s from 10 studs outside
+    -- Anti Delivery: cap Giant carry movement at 12 studs/s from 10 studs outside
     -- the perimeter of the player's own DeliveryHitbox. Index streamed zones once.
     function S.clearDelivery()
         for _, link in ipairs(S.delivery.links) do link:Disconnect() end
@@ -7244,7 +7269,7 @@ do
         return false
     end
     function S.release()
-        -- Do not leave the 15-stud/s Anti Delivery velocity latched after leaving
+        -- Do not leave the 12-stud/s Anti Delivery velocity latched after leaving
         -- the 10-stud approach area, disabling the toggle, or respawning.
         if S.mode == "Delivery" and S.root and S.root.Parent then
             local velocity = S.root.AssemblyLinearVelocity
@@ -7300,7 +7325,7 @@ do
         if carrying and FUNHUBFx.getSetting("antiDeliveryFailed", false) == true and not potionState.stopped then
             local root = char:FindFirstChild("HumanoidRootPart")
             if root and (root.Size.Y > 2.5 or potionState.isGiant(char)) and S.inDelivery(root) then
-                return 15, "Delivery"
+                return 12, "Delivery"
             end
         end
 
@@ -7344,7 +7369,7 @@ do
         end
     end
     -- Exact profile movement from the supplied controller. This function owns
-    -- Normal / Carry / Cloak and the 10-stud Delivery approach at 15 studs/s on each physics step.
+    -- Normal / Carry / Cloak and the 10-stud Delivery approach at 12 studs/s on each physics step.
     function S.applyPotionProfile()
         if S.stopped or not FUNHUB_ALIVE() then return end
         local char = player.Character
@@ -8693,8 +8718,12 @@ function U.hit(parent, z)
 end
 
 local gui = new("ScreenGui", { Name = HttpService:GenerateGUID(false), ResetOnSpawn = false, IgnoreGuiInset = true,
-    ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 1000 })
-if not pcall(function() gui.Parent = gethui() end) or not gui.Parent then gui.Parent = safeGuiTarget end
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = IsMobile and 10000 or 1000 })
+local guiParent = getGuiParent()
+local parentOK = pcall(function() gui.Parent = guiParent end)
+if not parentOK or not gui.Parent then
+    pcall(function() gui.Parent = playerGui or safeGuiTarget end)
+end
 local root = new("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromOffset(1745, 960) }, gui)
 
 -- Track original purple-tinted colors so every current and future UI element follows the selected background palette.
@@ -9691,7 +9720,9 @@ function U.notify(title, text, dur)
 end
 
 local MAIN = U.panel(root, UDim2.fromOffset(350, 400), UDim2.new(0.5, 0, 0.5, 0), Vector2.new(0.5, 0.5), 0, 16, "main")
-MAIN.Visible = U.get("mainOpen", true)
+-- On phones, always show the main panel at startup. A saved desktop "closed"
+-- state must not leave the iOS user with no visible way to open the hub.
+MAIN.Visible = IsMobile and true or U.get("mainOpen", true)
 for _, w in ipairs(R.wins) do if w.f == MAIN then w.mainBase = 0.3 end end
 local mainHd, mainBtns, mainTitle = U.header(MAIN, " ", 34, 14, "main")
 mainTitle.Size, mainTitle.TextTruncate = UDim2.new(1, -82, 1, 0), Enum.TextTruncate.AtEnd
@@ -9700,6 +9731,28 @@ function U.setMainOpen(visible)
     U.showWindow(MAIN, visible, "mainOpen")
 end
 function U.toggleMain() U.setMainOpen(not U.windowOpen(MAIN)) end
+
+-- Touch-friendly recovery launcher. It appears whenever the main panel is
+-- closed, so mobile users never need a keyboard shortcut or inventory Tool.
+local mobileOpenButton
+if IsMobile then
+    mobileOpenButton = new("TextButton", {
+        Name = "FUNHUB_Mobile_Open", AnchorPoint = Vector2.new(1, 1),
+        Position = UDim2.new(1, -16, 1, -112), Size = UDim2.fromOffset(88, 42),
+        BackgroundColor3 = C.CARD, BackgroundTransparency = 0.04,
+        BorderSizePixel = 0, Text = "OPEN HUB", TextColor3 = C.WHITE,
+        TextSize = 11, Font = Enum.Font.GothamBold, AutoButtonColor = true,
+        Visible = not MAIN.Visible, ZIndex = 250,
+    }, root)
+    U.round(mobileOpenButton, 12)
+    U.stroke(mobileOpenButton, 1.8)
+    mobileOpenButton.Activated:Connect(function() U.setMainOpen(true) end)
+    U.on(MAIN:GetPropertyChangedSignal("Visible"), function()
+        if mobileOpenButton and mobileOpenButton.Parent then
+            mobileOpenButton.Visible = not MAIN.Visible
+        end
+    end)
+end
 
 function U.repaintAccent()
     for o, bindings in pairs(R.themed) do
@@ -11853,7 +11906,7 @@ do
         tip = "Nearest brainrot using the supplied grab timing. Auto Potion on Grab drinks just before pickup." })
     U.toggle(c, "Anti Delivery Failed", { get = function() return U.get("antiDeliveryFailed", false) end,
         set = function(v) U.set("antiDeliveryFailed", v) F.movementSync() end,
-        tip = "Slows Giant carry movement to 15 studs/s from 10 studs outside your own DeliveryHitbox perimeter. Other bases are ignored." })
+        tip = "Slows Giant carry movement to 12 studs/s from 10 studs outside your own DeliveryHitbox perimeter. Other bases are ignored." })
     U.toggle(c, "Delivery ESP", { get = function() return U.get("delivery", false) end,
         set = F.setDeliveryESP, dots = F.openDeliveryESPSettings,
         tip = "Your delivery zone through walls, distance and an off-screen guide. Works independently of Base ESP." })
