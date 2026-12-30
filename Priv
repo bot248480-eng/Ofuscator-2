@@ -9068,11 +9068,17 @@ if not AC.noNameGlobalScaleV1 then
 end
 U.scaleTargets = {}
 function U.getSelectedScale()
-    return U.scalePercent(U.get("uiScalePercent", 70))
+    local value = U.scalePercent(U.get("uiScalePercent", 70))
+    -- Old saved configs could leave mobile at 50-70%, making the entire hub
+    -- difficult to read. Keep phone UI at a usable, viewport-fitted size.
+    if IsMobile then value = math.clamp(math.max(value, 100), 100, 105) end
+    return value
 end
 function U.setSelectedScale(value)
     AC.uiScaleTarget = "All UI"
-    AC.uiScalePercent = U.scalePercent(value)
+    value = U.scalePercent(value)
+    if IsMobile then value = math.clamp(value, 100, 105) end
+    AC.uiScalePercent = value
     U.applyPanelScales()
     saveHubConfig()
 end
@@ -9084,16 +9090,30 @@ function U.fit()
     local cam = Workspace.CurrentCamera
     local vp = cam and cam.ViewportSize or Vector2.new(1920, 1080)
     local s = math.max(vp.Y / 960, 0.45)
-    if U.activeTheme == "og funhub" then
-        s = math.clamp(vp.X / 1920, IsMobile and 0.6 or 0.5, IsMobile and 0.9 or 1.2)
-        s = math.min(s, (vp.X - 16) / (IsMobile and 420 or 380), (vp.Y - 16) / (IsMobile and 520 or 480))
+
+    if IsMobile then
+        -- Fit the full panel to the phone's safe viewport, then use at least
+        -- 100% of that fitted size. This works in portrait and landscape and
+        -- avoids the old 70% saved scale shrinking every control on phones.
+        local designW, designH = 350, 400
+        if U.activeTheme == "og funhub" then
+            designW, designH = 420, 520
+        elseif U.activeTheme == "Funhub 1.4 GUI" then
+            designW, designH = 390, 620
+        end
+        s = math.min((vp.X - 24) / designW, (vp.Y - 24) / designH, 1.15)
+    elseif U.activeTheme == "og funhub" then
+        s = math.clamp(vp.X / 1920, 0.5, 1.2)
+        s = math.min(s, (vp.X - 16) / 380, (vp.Y - 16) / 480)
     elseif U.activeTheme == "Funhub 5.5" then
-        s = IsMobile and math.min((vp.X - 24) / 350, (vp.Y - 24) / 400, 1.15)
-            or math.clamp(vp.Y / 1080, 0.85, 1.15)
-    elseif U.activeTheme == "Funhub 1.4 GUI" and IsMobile then
-        s = math.min(vp.X / 390, vp.Y / 620)
-    elseif vp.X / s < 760 then s = vp.X / 760 end
-    uiScale.Scale = math.max(s * U.scalePercent(U.get("uiScalePercent", 100)) / 100, 0.1)
+        s = math.clamp(vp.Y / 1080, 0.85, 1.15)
+    elseif vp.X / s < 760 then
+        s = vp.X / 760
+    end
+
+    local selectedScale = IsMobile and U.getSelectedScale()
+        or U.scalePercent(U.get("uiScalePercent", 100))
+    uiScale.Scale = math.max(s * selectedScale / 100, 0.1)
     root.Size = UDim2.fromOffset(vp.X / uiScale.Scale, vp.Y / uiScale.Scale)
     if U.clampWindows then task.defer(U.clampWindows) end
 end
@@ -12766,7 +12786,7 @@ do
     scaleMinus.Position, scaleMinus.Size = UDim2.new(1, -104, 0.5, -13), UDim2.fromOffset(28, 26)
     scaleMinus.BackgroundColor3, scaleMinus.BackgroundTransparency = C.ELEM, 0.1
     U.round(scaleMinus, 7)
-    local scaleValue = U.text("TextLabel", scaleRow, "70%", 13, WB, C.A2, Enum.TextXAlignment.Center)
+    local scaleValue = U.text("TextLabel", scaleRow, tostring(U.getSelectedScale()) .. "%", 13, WB, C.A2, Enum.TextXAlignment.Center)
     scaleValue.Position, scaleValue.Size = UDim2.new(1, -72, 0.5, -12), UDim2.fromOffset(44, 24)
     local scalePlus = U.text("TextButton", scaleRow, "+", 17, WB, C.TEXT, Enum.TextXAlignment.Center)
     scalePlus.Position, scalePlus.Size = UDim2.new(1, -26, 0.5, -13), UDim2.fromOffset(26, 26)
@@ -15394,7 +15414,7 @@ function F.resetConfig()
     HubConfig.stealKeybind = "None"
     currentStealKey = nil
     AC.funhubV14Colors = true
-    C.A1, C.A2 = rgb(40, 128, 255), rgb(78, 192, 255)
+    C.A1, C.A2 = rgb(177, 105, 255), rgb(222, 184, 255)
     U.setFont("Gotham")
     U.applyTransparency()
     F.speedSync() F.miscSync() F.semiSync()
