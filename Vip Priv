@@ -465,12 +465,22 @@ local function stealSpeed()
     return math.clamp(tonumber(currentSpeed) or 25, STEAL_SPEED_MIN, STEAL_SPEED_MAX)
 end
 
--- Carry-state aliases from the supplied DatShawn source.
+-- Carry-state aliases shared by PC and touch clients. Treat textual false/zero
+-- values as false instead of accidentally enabling a carry-only movement mode.
 local function isStealBoostLive()
     for _, object in ipairs({ player, player.Character }) do
-        for _, name in ipairs({ "Stealing", "steal", "stolen", "isStealing", "IsSteal", "issteal", "Steal" }) do
-            local value = object:GetAttribute(name)
-            if value ~= nil and value ~= false and value ~= 0 and value ~= "" then return true end
+        if object then
+            for _, name in ipairs({ "Stealing", "steal", "stolen", "isStealing", "IsSteal", "issteal", "Steal", "Carrying", "IsCarrying" }) do
+                local value = object:GetAttribute(name)
+                if value == true then return true end
+                if type(value) == "number" and value ~= 0 then return true end
+                if type(value) == "string" then
+                    local lower = value:lower():match("^%s*(.-)%s*$")
+                    if lower ~= "" and lower ~= "false" and lower ~= "0" and lower ~= "nil" and lower ~= "none" then
+                        return true
+                    end
+                end
+            end
         end
     end
     return false
@@ -484,16 +494,38 @@ do
     local cached, checkedAt = nil, 0
     local function isMine(base)
         local sign = base and base.Parent and base:FindFirstChild("PlotSign")
-        local yourBase = sign and sign:FindFirstChild("YourBase")
-        return yourBase ~= nil and yourBase.Enabled
+        if not sign then return false end
+        local yourBase = sign:FindFirstChild("YourBase", true)
+        if yourBase then
+            if yourBase:IsA("BoolValue") then return yourBase.Value == true end
+            local ok, enabled = pcall(function() return yourBase.Enabled end)
+            if ok and type(enabled) == "boolean" then return enabled end
+            local okValue, value = pcall(function() return yourBase.Value end)
+            if okValue and type(value) == "boolean" then return value end
+        end
+        -- Some mobile/streaming layouts expose only the owner text, not a
+        -- GuiObject.Enabled marker. Match the sign exactly to avoid false owners.
+        for _, label in ipairs(sign:GetDescendants()) do
+            if label:IsA("TextLabel") or label:IsA("TextButton") or label:IsA("TextBox") then
+                local text = tostring(label.Text or ""):gsub("<[^>]+>", ""):match("^%s*(.-)%s*$")
+                text = text:gsub("'[sS]%s+[Bb]ase$", ""):gsub("’[sS]%s+[Bb]ase$", ""):match("^%s*(.-)%s*$")
+                local lower = text:lower()
+                if lower == tostring(player.Name):lower() or lower == tostring(player.DisplayName):lower() then
+                    return true
+                end
+            end
+        end
+        return false
     end
     findMyBase = function()
         local now = os.clock()
-        if cached and now - checkedAt < 2 and cached.Parent then return cached end
-        if cached and isMine(cached) then checkedAt = now return cached end
-        cached = nil
         local plots = Workspace:FindFirstChild("Plots")
-        if not plots then return nil end
+        if not plots then cached = nil return nil end
+        if cached and cached.Parent and cached:IsDescendantOf(plots) then
+            if now - checkedAt < 2 then return cached end
+            if isMine(cached) then checkedAt = now return cached end
+        end
+        cached = nil
         for _, base in ipairs(plots:GetChildren()) do
             if isMine(base) then cached, checkedAt = base, now return base end
         end
@@ -3656,7 +3688,11 @@ do
     end
 
     local charCtrl
-    pcall(function() charCtrl = require(ReplicatedStorage.Controllers.CharacterController) end)
+    pcall(function()
+        local controllersFolder = ReplicatedStorage:FindFirstChild("Controllers")
+        local charModule = controllersFolder and controllersFolder:FindFirstChild("CharacterController")
+        if charModule and charModule:IsA("ModuleScript") then charCtrl = require(charModule) end
+    end)
     local adminConn, adminNext = nil, 0
     adminConn = RunService.Heartbeat:Connect(function()
         if not FUNHUB_ALIVE() then adminConn:Disconnect() return end
@@ -3812,12 +3848,24 @@ do
     local net = ReplicatedStorage:FindFirstChild("Packages")
     net = net and net:FindFirstChild("Net")
 
+    -- Controllers is optional in some Roblox clients / streamed mobile sessions.
+    -- Never index ReplicatedStorage.Controllers directly: that throws if the folder
+    -- is absent and aborts the entire hub before its UI can finish loading.
+    local controllersFolder = ReplicatedStorage:FindFirstChild("Controllers")
     local charCtrl, camCtrl
-    pcall(function() charCtrl = require(ReplicatedStorage.Controllers.CharacterController) end)
-    pcall(function() camCtrl = require(ReplicatedStorage.Controllers.CameraController) end)
-    local boomSound = ReplicatedStorage.Controllers:FindFirstChild("ItemController")
-    boomSound = boomSound and boomSound:FindFirstChild("BoogieBombController")
-    boomSound = boomSound and boomSound:FindFirstChild("BOOM")
+    if controllersFolder then
+        local charModule = controllersFolder:FindFirstChild("CharacterController")
+        local camModule = controllersFolder:FindFirstChild("CameraController")
+        if charModule and charModule:IsA("ModuleScript") then
+            pcall(function() charCtrl = require(charModule) end)
+        end
+        if camModule and camModule:IsA("ModuleScript") then
+            pcall(function() camCtrl = require(camModule) end)
+        end
+    end
+    local itemController = controllersFolder and controllersFolder:FindFirstChild("ItemController")
+    local boogieController = itemController and itemController:FindFirstChild("BoogieBombController")
+    local boomSound = boogieController and boogieController:FindFirstChild("BOOM")
 
     local function defaultFov()
         local ok, f = pcall(function() return camCtrl:GetDefaultFov() end)
@@ -7214,21 +7262,33 @@ end)()
 do
     if type(FUNHUB_ENV.__FHMovementCleanup) == "function" then pcall(FUNHUB_ENV.__FHMovementCleanup) end
     local S = { mode = "Off", links = {}, stopped = false,
-        delivery = { plots = nil, parts = {}, links = {} } }
-    local MOVE_KEYS = {
-        [Enum.KeyCode.W] = true, [Enum.KeyCode.A] = true,
-        [Enum.KeyCode.S] = true, [Enum.KeyCode.D] = true,
-    }
+        delivery = { plots = nil, objects = {}, links = {} } }
     local lastMoveDir = Vector3.zero
     FUNHUBFx.motion = S
-    -- Anti Delivery: cap Giant carry movement at 12 studs/s from 10 studs outside
-    -- the perimeter of the player's own DeliveryHitbox. Index streamed zones once.
+    -- Anti Delivery Failed: three own-base perimeter tiers. The old inner
+    -- radius is preserved (10 studs -> 12 speed); two outer approach tiers are
+    -- added (15 -> 34 speed, 20 -> 37 speed). Index streamed zones once.
     function S.clearDelivery()
-        for _, link in ipairs(S.delivery.links) do link:Disconnect() end
+        for _, link in ipairs(S.delivery.links) do
+            if link and link.Connected then link:Disconnect() end
+        end
         table.clear(S.delivery.links)
-        table.clear(S.delivery.parts)
+        table.clear(S.delivery.objects)
         S.delivery.plots = nil
     end
+
+    local DELIVERY_TIER_1_DISTANCE, DELIVERY_TIER_2_DISTANCE, DELIVERY_TIER_3_DISTANCE = 10, 15, 20
+    local DELIVERY_TIER_1_SPEED, DELIVERY_TIER_2_SPEED, DELIVERY_TIER_3_SPEED = 12, 34, 37
+
+    local function invalidateDeliveryAncestors(object, plots)
+        local ancestor = object and object.Parent
+        while ancestor and ancestor ~= plots do
+            local entry = S.delivery.objects[ancestor]
+            if entry then entry.part = nil end
+            ancestor = ancestor.Parent
+        end
+    end
+
     function S.syncDelivery()
         local plots = not S.stopped and FUNHUBFx.getSetting("antiDeliveryFailed", false) == true
             and Workspace:FindFirstChild("Plots") or nil
@@ -7236,48 +7296,108 @@ do
         S.clearDelivery()
         S.delivery.plots = plots
         if not plots then return end
-        local function consider(part)
-            if part:IsA("BasePart") and part.Name == "DeliveryHitbox" then
-                S.delivery.parts[part] = true
+
+        local function consider(object)
+            if object.Name == "DeliveryHitbox" and (object:IsA("BasePart") or object:IsA("Model") or object:IsA("Folder")) then
+                S.delivery.objects[object] = S.delivery.objects[object] or {}
             end
+            invalidateDeliveryAncestors(object, plots)
         end
+        local function remove(object)
+            S.delivery.objects[object] = nil
+            invalidateDeliveryAncestors(object, plots)
+        end
+
         S.delivery.links[1] = plots.DescendantAdded:Connect(consider)
-        S.delivery.links[2] = plots.DescendantRemoving:Connect(function(part) S.delivery.parts[part] = nil end)
-        for _, part in ipairs(plots:GetDescendants()) do consider(part) end
+        S.delivery.links[2] = plots.DescendantRemoving:Connect(remove)
+        for _, object in ipairs(plots:GetDescendants()) do
+            if object.Name == "DeliveryHitbox" then consider(object) end
+        end
     end
-    local DELIVERY_APPROACH_STUDS = 10
-    function S.inDelivery(root)
+
+    local function deliveryGeometry(object, entry)
+        if object:IsA("BasePart") then return object.CFrame, object.Size end
+        local part = entry.part
+        if not part or not part.Parent or not part:IsDescendantOf(object) then
+            part = object:FindFirstChildWhichIsA("BasePart", true)
+            entry.part = part
+        end
+        if not part then return nil end
+        if object:IsA("Model") then
+            local ok, cf, size = pcall(function() return object:GetBoundingBox() end)
+            if ok and cf and size then return cf, size end
+        end
+        return part.CFrame, part.Size
+    end
+
+    function S.deliverySpeed(root)
         local plots = S.delivery.plots
-        if not (root and root.Parent and plots and plots.Parent) then return false end
-
-        -- Use the base ownership sign directly; this still works when Quick Grab
-        -- has never been enabled and when the client is on a touch-only device.
+        if not (root and root.Parent and plots and plots.Parent) then return nil end
         local owner = findMyBase()
-        if not owner or not owner.Parent or not owner:IsDescendantOf(plots) then return false end
+        if not owner or not owner.Parent or not owner:IsDescendantOf(plots) then return nil end
 
-        for part in pairs(S.delivery.parts) do
-            if not part.Parent or part.Name ~= "DeliveryHitbox" or not part:IsDescendantOf(owner) then
-                if not part.Parent or not part:IsDescendantOf(plots) then S.delivery.parts[part] = nil end
-            else
-                -- Distance from the oriented hitbox's horizontal perimeter. The
-                -- 10-stud approach radius is measured outside the hitbox, not from
-                -- the plot center, and never includes another player's delivery.
-                local relative = part.CFrame:PointToObjectSpace(root.Position)
-                local half = part.Size * 0.5
-                if math.abs(relative.Y) <= half.Y + 6 then
-                    local dx = math.max(math.abs(relative.X) - half.X, 0)
-                    local dz = math.max(math.abs(relative.Z) - half.Z, 0)
-                    if (dx * dx + dz * dz) <= (DELIVERY_APPROACH_STUDS * DELIVERY_APPROACH_STUDS) then
-                        return true
+        local nearestOutside = math.huge
+        for object, entry in pairs(S.delivery.objects) do
+            if not object.Parent or not object:IsDescendantOf(plots) or object.Name ~= "DeliveryHitbox" then
+                S.delivery.objects[object] = nil
+            elseif object:IsDescendantOf(owner) then
+                local cf, size = deliveryGeometry(object, entry)
+                if cf and size then
+                    local relative = cf:PointToObjectSpace(root.Position)
+                    local half = size * 0.5
+                    if math.abs(relative.Y) <= half.Y + 8 then
+                        -- Horizontal distance from the oriented hitbox perimeter.
+                        local dx = math.max(math.abs(relative.X) - half.X, 0)
+                        local dz = math.max(math.abs(relative.Z) - half.Z, 0)
+                        local outside = math.sqrt(dx * dx + dz * dz)
+                        if outside < nearestOutside then nearestOutside = outside end
                     end
                 end
             end
         end
-        return false
+
+        if nearestOutside <= DELIVERY_TIER_1_DISTANCE then return DELIVERY_TIER_1_SPEED end
+        if nearestOutside <= DELIVERY_TIER_2_DISTANCE then return DELIVERY_TIER_2_SPEED end
+        if nearestOutside <= DELIVERY_TIER_3_DISTANCE then return DELIVERY_TIER_3_SPEED end
+        return nil
+    end
+
+    -- Mobile joystick fallback. Humanoid.MoveDirection remains the primary
+    -- source; PlayerModule's move vector is used only if the touch client reports
+    -- a zero world direction during an active thumbstick movement.
+    local mobileControls, mobileControlsCheckedAt = nil, 0
+    function S.moveDirection(hum)
+        local md = hum and hum.MoveDirection or Vector3.zero
+        local flat = Vector3.new(md.X, 0, md.Z)
+        if flat.Magnitude > 0.01 then
+            lastMoveDir = flat.Unit
+            return lastMoveDir
+        end
+        if IsMobile and os.clock() - mobileControlsCheckedAt > 1 then
+            mobileControlsCheckedAt = os.clock()
+            pcall(function()
+                local scripts = player:FindFirstChild("PlayerScripts")
+                local module = scripts and scripts:FindFirstChild("PlayerModule")
+                if module then mobileControls = require(module):GetControls() end
+            end)
+        end
+        if IsMobile and mobileControls then
+            local ok, vector = pcall(function() return mobileControls:GetMoveVector() end)
+            if ok and typeof(vector) == "Vector3" and vector.Magnitude > 0.01 then
+                local camera = Workspace.CurrentCamera
+                local world = camera and camera.CFrame:VectorToWorldSpace(Vector3.new(vector.X, 0, vector.Z)) or vector
+                flat = Vector3.new(world.X, 0, world.Z)
+                if flat.Magnitude > 0.01 then
+                    lastMoveDir = flat.Unit
+                    return lastMoveDir
+                end
+            end
+        end
+        return Vector3.zero
     end
     function S.release()
-        -- Do not leave the 12-stud/s Anti Delivery velocity latched after leaving
-        -- the 10-stud approach area, disabling the toggle, or respawning.
+        -- Do not leave a tiered Anti Delivery velocity latched after leaving
+        -- the approach bands, disabling the toggle, or respawning.
         if S.mode == "Delivery" and S.root and S.root.Parent then
             local velocity = S.root.AssemblyLinearVelocity
             S.root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
@@ -7328,11 +7448,18 @@ do
         return math.clamp(value, low, high)
     end
     function S.choose(char, hum, flying, carrying)
-        -- The own-base delivery slowdown always wins while carrying a Giant.
+        -- Anti Delivery tiers always win over normal/carpet/cloak profiles while
+        -- a Giant is being carried, on both desktop keyboard and mobile joystick.
         if carrying and FUNHUBFx.getSetting("antiDeliveryFailed", false) == true and not potionState.stopped then
             local root = char:FindFirstChild("HumanoidRootPart")
-            if root and (root.Size.Y > 2.5 or potionState.isGiant(char)) and S.inDelivery(root) then
-                return 12, "Delivery"
+            local isGiant = root and root.Size.Y > 2.5
+            if not isGiant then
+                local ok, giant = pcall(potionState.isGiant, char)
+                isGiant = ok and giant == true
+            end
+            if root and isGiant then
+                local deliverySpeed = S.deliverySpeed(root)
+                if deliverySpeed then return deliverySpeed, "Delivery" end
             end
         end
 
@@ -7376,7 +7503,7 @@ do
         end
     end
     -- Exact profile movement from the supplied controller. This function owns
-    -- Normal / Carry / Cloak and the 10-stud Delivery approach at 12 studs/s on each physics step.
+    -- Normal / Carry / Cloak. Tiered Anti Delivery uses the Heartbeat actuator below.
     function S.applyPotionProfile()
         if S.stopped or not FUNHUB_ALIVE() then return end
         local char = player.Character
@@ -7397,22 +7524,12 @@ do
 
         local flying = S.flyTool(char) ~= nil
         local speed, mode = S.choose(char, hum, flying, isStealBoostLive())
-        if mode ~= "PotionNormal" and mode ~= "PotionCarry" and mode ~= "PotionCloak" and mode ~= "Delivery" then
+        if mode == "Delivery" then return end -- Delivery is applied by the persistent actuator below.
+        if mode ~= "PotionNormal" and mode ~= "PotionCarry" and mode ~= "PotionCloak" then
             return
         end
 
-        local moveDirection = hum.MoveDirection
-        local direction = Vector3.new(moveDirection.X, 0, moveDirection.Z)
-        if direction.Magnitude > 0.001 then
-            lastMoveDir = direction
-        elseif lastMoveDir.Magnitude > 0 then
-            for key in pairs(MOVE_KEYS) do
-                if UserInputService:IsKeyDown(key) then
-                    direction = lastMoveDir
-                    break
-                end
-            end
-        end
+        local direction = S.moveDirection(hum)
 
         local velocity = root.AssemblyLinearVelocity
         if direction.Magnitude > 0.05 then
@@ -7451,16 +7568,27 @@ do
             end
             S.release() return
         end
-        local flat = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
-        if flat.Magnitude > 0.001 then lastMoveDir = flat end
+        local flat = S.moveDirection(hum)
 
-        -- Normal / Carry / Cloak and Delivery are applied in PreSimulation and
-        -- PostSimulation by S.applyPotionProfile. Heartbeat only records the mode.
-        if mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak" or mode == "Delivery" then
+        -- Delivery uses a persistent horizontal actuator. This is more reliable
+        -- on touch clients than setting AssemblyLinearVelocity once per frame.
+        if mode == "Delivery" then
+            if hum.WalkSpeed <= 0 then S.suspend() return end
+            local direction = S.moveDirection(hum)
+            S.build(root)
+            S.force.VectorVelocity = direction.Magnitude > 0.01
+                and Vector3.new(direction.X * speed, 0, direction.Z * speed) or Vector3.zero
+            S.force.Enabled = true
+            S.root, S.mode = root, "Delivery"
+            FUNHUBFx.potionSpeedActive = true
+            return
+        end
+
+        -- Normal / Carry / Cloak remain owned by the Pre/PostSimulation profile.
+        if mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak" then
             if S.force or S.root ~= root then S.release() end
             S.root, S.mode = root, mode
-            FUNHUBFx.potionSpeedActive = mode == "Delivery" or mode == "PotionNormal"
-                or mode == "PotionCarry" or mode == "PotionCloak"
+            FUNHUBFx.potionSpeedActive = true
             return
         end
 
@@ -7489,15 +7617,6 @@ do
             local extra = math.max(speed - hum.WalkSpeed, 0)
             if extra > 0 then root.CFrame = root.CFrame + flat * extra * math.clamp(dt, 0, 0.1) end
             S.mode = mode
-            return
-        end
-        if mode == "Delivery" then
-            if hum.WalkSpeed <= 0 then S.suspend() return end
-            S.build(root)
-            S.force.VectorVelocity = flat.Magnitude > 0.1 and flat.Unit * speed or Vector3.zero
-            S.force.Enabled = true
-            S.mode = mode
-            FUNHUBFx.potionSpeedActive = true
             return
         end
         if flat.Magnitude <= 0.001 or hum.WalkSpeed <= 0 then S.suspend() return end
@@ -11920,7 +12039,7 @@ do
         tip = "Nearest brainrot using the supplied grab timing. Auto Potion on Grab drinks just before pickup." })
     U.toggle(c, "Anti Delivery Failed", { get = function() return U.get("antiDeliveryFailed", false) end,
         set = function(v) U.set("antiDeliveryFailed", v) F.movementSync() end,
-        tip = "Slows Giant carry movement to 12 studs/s from 10 studs outside your own DeliveryHitbox perimeter. Other bases are ignored." })
+        tip = "Giant carry speed near your own DeliveryHitbox: 10 studs = 12 speed, 15 studs = 34 speed, 20 studs = 37 speed. Other bases are ignored." })
     U.toggle(c, "Delivery ESP", { get = function() return U.get("delivery", false) end,
         set = F.setDeliveryESP, dots = F.openDeliveryESPSettings,
         tip = "Your delivery zone through walls, distance and an off-screen guide. Works independently of Base ESP." })
@@ -17477,3 +17596,1522 @@ end)()
         end)
     end
 end)()
+
+task.wait(1)
+
+repeat task.wait() until game:IsLoaded()
+
+-- ═══════════════════════════════════════════════════════════════
+--  OBSIDIAN DNS · V1 (DESIRE) + V2 (AKUMA) + V3 (VALLOWT)
+--  Bypass getRemote + kids[807] · Same power mobile/PC · FPS mobile
+-- ═══════════════════════════════════════════════════════════════
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+local Workspace = game:GetService("Workspace")
+
+local LocalPlayer = Players.LocalPlayer
+local isMobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+
+pcall(function()
+    local old = CoreGui:FindFirstChild("ObsidianDNS")
+    if old then old:Destroy() end
+end)
+pcall(function()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        local old2 = pg:FindFirstChild("ObsidianDNS")
+        if old2 then old2:Destroy() end
+    end
+end)
+pcall(function()
+    game:GetService("NetworkClient"):SetOutgoingKBPSLimit(math.huge)
+end)
+
+-- ─── CONFIG (same power mobile + PC) ───────────────────────────
+local CONFIG_FOLDER = "ObsidianDNS"
+local CONFIG_FILE = CONFIG_FOLDER .. "/config.json"
+local GEN_KEY = "ObsidianDNSConfig"
+
+local config = {
+    Mode = "V1",
+    V1Power = 4200000, V1Delay = 0.18,
+    CarryPower = 3150000, CarryDelay = 0.09,
+    Streamer = false, Carry = false,
+    V2Power = 4.3, V2Delay = 0.02,
+    V3Power = 4000000, V3Delay = 0.10,
+    Keybind = "T",
+    CFrameEnabled = true, CustomCFrame = false,
+    CFrameStuds = 2, CFrameDelay = 0.18,
+    CustomStuns = 2, CustomDelay = 0.18,
+    MainLocked = false, MainX = nil, MainY = nil,
+    Theme = "Negro", Tab = "Controls",
+    Expanded = false, Scale = isMobile and 1.15 or 1.0,
+}
+
+local function envStore()
+    local ok, g = pcall(function() return getgenv() end)
+    if ok and type(g) == "table" then return g end
+    return _G
+end
+
+local function saveConfig()
+    local ok, s = pcall(function() return HttpService:JSONEncode(config) end)
+    if not ok or type(s) ~= "string" then return end
+    pcall(function() envStore()[GEN_KEY] = s end)
+    pcall(function()
+        if writefile then
+            if makefolder then pcall(makefolder, CONFIG_FOLDER) end
+            writefile(CONFIG_FILE, s)
+        end
+    end)
+end
+
+local function loadConfig()
+    local raw = nil
+    pcall(function()
+        if isfile and readfile then
+            if isfile(CONFIG_FILE) then raw = readfile(CONFIG_FILE) end
+        end
+    end)
+    if type(raw) ~= "string" or raw == "" then
+        pcall(function() local v = envStore()[GEN_KEY] if type(v) == "string" then raw = v end end)
+    end
+    if type(raw) ~= "string" or raw == "" then return end
+    local ok, d = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not ok or type(d) ~= "table" then return end
+    for k, v in pairs(d) do
+        if config[k] == nil then
+            if type(v) == "number" or type(v) == "string" or type(v) == "boolean" then config[k] = v end
+        elseif type(v) == type(config[k]) then config[k] = v end
+    end
+end
+loadConfig()
+
+if config.Mode ~= "V1" and config.Mode ~= "V2" and config.Mode ~= "V3" then config.Mode = "V1" end
+config.V1Power = math.clamp(math.floor(tonumber(config.V1Power) or 4200000), 100000, 50000000)
+config.V1Delay = math.clamp(tonumber(config.V1Delay) or 0.18, 0.01, 10)
+config.CarryPower = math.clamp(math.floor(tonumber(config.CarryPower) or 3150000), 100000, 50000000)
+config.CarryDelay = math.clamp(tonumber(config.CarryDelay) or 0.09, 0.01, 10)
+config.V2Power = math.clamp(tonumber(config.V2Power) or 4.3, 0.1, 8.0)
+config.V2Delay = math.clamp(tonumber(config.V2Delay) or 0.02, 0.01, 2.0)
+config.V3Power = math.clamp(math.floor(tonumber(config.V3Power) or 4000000), 100000, 50000000)
+config.V3Delay = math.clamp(tonumber(config.V3Delay) or 0.10, 0.01, 10)
+config.CFrameStuds = math.max(1, tonumber(config.CFrameStuds) or 2)
+config.CFrameDelay = math.max(0, tonumber(config.CFrameDelay) or 0.18)
+config.CustomStuns = math.max(1, tonumber(config.CustomStuns) or 2)
+config.CustomDelay = math.max(0, tonumber(config.CustomDelay) or 0.18)
+config.Scale = math.clamp(tonumber(config.Scale) or (isMobile and 1.15 or 1.0), 0.5, 2.0)
+if config.MainX then config.MainX = tonumber(config.MainX) end
+if config.MainY then config.MainY = tonumber(config.MainY) end
+if config.Tab ~= "Controls" and config.Tab ~= "Backgrounds" then config.Tab = "Controls" end
+
+local MASK = "••••"
+
+local function parsePowerBytes(text)
+    text = tostring(text):lower():gsub("%s", ""):gsub(",", ""):gsub("m", "")
+    local n = tonumber(text)
+    if not n then return nil end
+    if n < 1000 then n = n * 1000000 end
+    return math.clamp(math.floor(n), 100000, 50000000)
+end
+local function formatPowerBytes(n)
+    local m = n / 1000000
+    if m == math.floor(m) then return math.floor(m) .. "M" end
+    return string.format("%.1fM", m)
+end
+local function parsePowerV2(text)
+    text = tostring(text):lower():gsub("%s", ""):gsub(",", "")
+    local n = tonumber(text)
+    if not n then return nil end
+    return math.clamp(math.floor(n * 10 + 0.5) / 10, 0.1, 8.0)
+end
+local function formatPowerV2(n) return string.format("%.1f", n) end
+
+local function currentPowerText()
+    if config.Mode == "V2" then return formatPowerV2(config.V2Power) end
+    if config.Mode == "V3" then return formatPowerBytes(config.V3Power) end
+    return formatPowerBytes(config.V1Power)
+end
+local function currentDelayText()
+    if config.Mode == "V2" then return string.format("%g", config.V2Delay) end
+    if config.Mode == "V3" then return string.format("%g", config.V3Delay) end
+    return string.format("%g", config.V1Delay)
+end
+
+-- ─── STATE ─────────────────────────────────────────────────────
+local state = {
+    theme = config.Theme or "Negro",
+    enabled = false,
+    cframe = config.CFrameEnabled or false,
+    customCFrame = config.CustomCFrame or false,
+    locked = config.MainLocked or false,
+    expanded = config.Expanded or false,
+    capturingKey = false,
+    key = (function()
+        local ok, kc = pcall(function() return Enum.KeyCode[config.Keybind] end)
+        return (ok and typeof(kc) == "EnumItem") and kc or Enum.KeyCode.T
+    end)(),
+    tab = config.Tab or "Controls",
+    stuns = tostring(config.CustomStuns),
+    delay = tostring(config.CustomDelay),
+    mode = config.Mode,
+}
+if state.customCFrame then
+    config.CFrameStuds = config.CustomStuns
+    config.CFrameDelay = config.CustomDelay
+end
+
+local lagging, lagThread, onCarry = false, nil, false
+local updateMainState, refreshValueBoxes, updateLockState, updateKeyDisplay, setThemeImage
+local applyWalkState, cframeRefresh, refreshModeRows
+local powerBox, delayBox
+
+-- ═══════════════════════════════════════════════════════════════
+--  BYPASS getRemote (VALLOWT) + EVENT RESOLUTION
+-- ═══════════════════════════════════════════════════════════════
+
+local function getRemote()
+    local NAME = "c6425381-a7ec-4433-aaf9-4992e641a82c"
+    local KIND = "auto"
+    local IDENTITY = 8
+    local MEMORY_CATEGORY = "Packages.Net"
+    local TIMEOUT = 13
+    local ORDER = { "RemoteEvent", "RemoteFunction", "UnreliableRemoteEvent" }
+    local store = (getgenv and select(2, pcall(getgenv))) or nil
+    local cacheKey = NAME .. "/" .. KIND
+    if type(store) == "table" then
+        local hit = rawget(store, "__getRemoteCache")
+        if type(hit) == "table" and hit[cacheKey] then return hit[cacheKey].name, hit[cacheKey].remote end
+    end
+    local setIdentity = setthreadidentity or setidentity or set_thread_identity
+    local getIdentity = getthreadidentity or getidentity or get_thread_identity
+    local BLOCK = {
+        "cloneref","getrenv","getgenv","getreg","getgc","getupvalues","getupvalue","setupvalue",
+        "getconstants","getproto","getnamecallmethod","setnamecallmethod","superflow_bytecode",
+        "hookfunction","hookmetamethod","newcclosure","clonefunction","getrawmetatable",
+        "setrawmetatable","setreadonly","isreadonly","getsenv","getcallingscript",
+        "getscriptclosure","getinstances","getnilinstances","getloadedmodules","getconnections",
+        "firesignal","checkcaller","islclosure","iscclosure","setthreadidentity",
+        "getthreadidentity","request","http_request","setclipboard","writefile","readfile",
+        "listfiles","loadstring","decompile","saveinstance","gethui","identifyexecutor","syn",
+    }
+    local STANDARD = {
+        "assert","error","pcall","xpcall","select","type","typeof","tostring","tonumber","ipairs",
+        "pairs","next","rawget","rawset","rawequal","setmetatable","getmetatable","unpack","print",
+        "warn","require","getfenv","setfenv","string","table","math","os","coroutine","debug",
+        "bit32","buffer","utf8","task","game","workspace","Instance","Enum","Vector2","Vector3",
+        "CFrame","Color3","UDim","UDim2","Ray","TweenInfo","NumberRange","Random","DateTime",
+        "tick","time","wait","spawn",
+    }
+    local function dirtyNames(env)
+        local found = {}
+        for _, key in ipairs(BLOCK) do
+            local ok, value = pcall(function() return env[key] end)
+            if ok and value ~= nil then table.insert(found, key) end
+        end
+        return found
+    end
+    local cleanEnv
+    do
+        local renv
+        if getrenv then
+            local ok, env = pcall(getrenv)
+            if ok and type(env) == "table" then renv = env end
+        end
+        if renv and #dirtyNames(renv) == 0 then
+            cleanEnv = renv
+        else
+            local source = renv or (getgenv and getgenv()) or _G
+            local env = {}
+            pcall(function() for key, value in pairs(source) do env[key] = value end end)
+            for _, key in ipairs(STANDARD) do
+                if env[key] == nil then
+                    local ok, value = pcall(function() return source[key] end)
+                    if ok then env[key] = value end
+                end
+            end
+            for _, key in ipairs(BLOCK) do env[key] = nil end
+            env._G = env env.shared = {} env.script = nil
+            for _, key in ipairs({"pcall","getfenv","type","typeof","table","string"}) do
+                if env[key] == nil then env = nil break end
+            end
+            cleanEnv = env
+        end
+    end
+    if not cleanEnv then return nil, "no usable clean environment" end
+    local function scrub(fn)
+        if setfenv then pcall(setfenv, fn, cleanEnv) end
+        return fn
+    end
+    local function onCleanThread(fn)
+        local out, failure, finished
+        local callerIdentity
+        if getIdentity then
+            local ok, value = pcall(getIdentity)
+            if ok and type(value) == "number" then callerIdentity = value end
+        end
+        local function restore()
+            if setIdentity and callerIdentity then pcall(setIdentity, callerIdentity) end
+        end
+        local body = function()
+            if setIdentity then pcall(setIdentity, IDENTITY) end
+            if setfenv then pcall(setfenv, 0, cleanEnv) end
+            if debug and debug.setmemorycategory then pcall(debug.setmemorycategory, MEMORY_CATEGORY) end
+            local ok, result = pcall(fn)
+            if ok then out = result else failure = result end
+            finished = true
+        end
+        scrub(body)
+        local thread = coroutine.create(body)
+        local resumed, err = coroutine.resume(thread)
+        restore()
+        if not resumed then return nil, tostring(err) end
+        local waited = 0
+        while not finished and waited < TIMEOUT do task.wait(0.05) waited += 0.05 restore() end
+        restore()
+        if not finished then return nil, "no answer after " .. TIMEOUT .. "s" end
+        return out, failure
+    end
+    local function looksLikeNet(value)
+        if type(value) ~= "table" then return false end
+        local ok, result = pcall(function()
+            return type(rawget(value, "RemoteEvent")) == "function"
+                and type(rawget(value, "RemoteFunction")) == "function"
+        end)
+        return ok and result == true
+    end
+    local Net
+    if getgc then
+        local ok, objects = pcall(getgc, true)
+        if ok and type(objects) == "table" then
+            for _, obj in ipairs(objects) do
+                if looksLikeNet(obj) then Net = obj break end
+            end
+        end
+    end
+    if not Net then
+        local packages = game:GetService("ReplicatedStorage"):FindFirstChild("Packages")
+        local module = packages and packages:FindFirstChild("Net")
+        if not module then return nil, "ReplicatedStorage.Packages.Net is not here" end
+        local require1 = function() return require(module) end
+        scrub(require1)
+        local result = onCleanThread(require1)
+        if not looksLikeNet(result) then return nil, "could not get a working Net table" end
+        Net = result
+    end
+    local kinds = (KIND == "auto") and ORDER or { KIND }
+    local reasons = {}
+    for _, kind in ipairs(kinds) do
+        local getter = rawget(Net, kind)
+        if type(getter) ~= "function" then
+            table.insert(reasons, kind .. ": no such getter")
+        else
+            local call = function() return getter(Net, NAME) end
+            scrub(call)
+            local remote, failure = onCleanThread(call)
+            if remote ~= nil then
+                local full = tostring(remote)
+                pcall(function() full = remote.Name end)
+                if type(store) == "table" then
+                    local cache = rawget(store, "__getRemoteCache")
+                    if type(cache) ~= "table" then
+                        cache = {}
+                        pcall(function() store.__getRemoteCache = cache end)
+                    end
+                    cache[cacheKey] = { name = full, remote = remote }
+                end
+                return full, remote
+            end
+            table.insert(reasons, kind .. ": " .. tostring(failure))
+        end
+    end
+    return nil, "no remote named " .. NAME .. " -- " .. table.concat(reasons, " | ")
+end
+
+if getgenv then getgenv().getRemote = getRemote end
+
+-- ─── EVENT RESOLUTION: kids[807] → legacy → hashed bypass ─────
+local Event = nil
+
+local function isRemoteLike(inst)
+    return inst ~= nil and (inst:IsA("RemoteEvent") or inst:IsA("UnreliableRemoteEvent"))
+end
+
+local function resolveVallowt()
+    local ok, r = pcall(function()
+        local pkgs = ReplicatedStorage:WaitForChild("Packages", 5)
+        if not pkgs then return nil end
+        local net = pkgs:WaitForChild("Net", 5)
+        if not net then return nil end
+        return net:GetChildren()[807]
+    end)
+    if ok and typeof(r) == "Instance" then return r end
+    return nil
+end
+
+local function resolveLegacy()
+    local ok, r = pcall(function()
+        return ReplicatedStorage.Packages.Net:GetChildren()[6]
+    end)
+    if ok and typeof(r) == "Instance" then return r end
+    return nil
+end
+
+local function resolveHashed()
+    local ok, _, remote = pcall(getRemote)
+    if ok and typeof(remote) == "Instance" then return remote end
+    return nil
+end
+
+local function resolveEvent()
+    if Event and Event.Parent then return Event end
+    Event = nil
+    local result = resolveVallowt() or resolveLegacy() or resolveHashed()
+    Event = result
+    return Event
+end
+
+task.spawn(function()
+    for _ = 1, 20 do
+        if resolveEvent() then break end
+        task.wait(0.5)
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if Event and not Event.Parent then Event = nil end
+    end
+end)
+
+-- ─── PAYLOADS (same size mobile + PC) ──────────────────────────
+local v1Cache, v1CacheKey = nil, nil
+local function buildPayloadV1(n)
+    local key = tostring(n)
+    if v1Cache and v1CacheKey == key then return v1Cache end
+    local ok, b = pcall(function() return buffer.create(n) end)
+    if ok and b then v1Cache = b v1CacheKey = key return b end
+    local s = string.rep("\0", math.min(n, 2000000))
+    v1Cache = s v1CacheKey = key return s
+end
+
+local v2Cache, v2CacheKey = nil, nil
+local function buildPayloadV2(pf)
+    local bytes = math.floor(pf * 1000000)
+    bytes = math.clamp(bytes, 100000, 8000000)
+    local key = tostring(bytes)
+    if v2Cache and v2CacheKey == key then return v2Cache end
+    local ok, b = pcall(function() return buffer.create(bytes) end)
+    if ok and b then v2Cache = b v2CacheKey = key return b end
+    local s = string.rep("\0", math.min(bytes, 2000000))
+    v2Cache = s v2CacheKey = key return s
+end
+
+local v3Cache, v3CacheKey = nil, nil
+local function buildPayloadV3(n)
+    local key = tostring(n)
+    if v3Cache and v3CacheKey == key then return v3Cache end
+    local ok, b = pcall(function() return buffer.create(n) end)
+    if ok and b then v3Cache = b v3CacheKey = key return b end
+    local s = string.rep("\0", math.min(n, 2000000))
+    v3Cache = s v3CacheKey = key return s
+end
+
+local function buildCurrentPayload()
+    if config.Mode == "V2" then return buildPayloadV2(config.V2Power) end
+    if config.Mode == "V3" then return buildPayloadV3(onCarry and config.CarryPower or config.V3Power) end
+    return buildPayloadV1(onCarry and config.CarryPower or config.V1Power)
+end
+
+-- ─── CARRY ─────────────────────────────────────────────────────
+local function isStealing()
+    local char = LocalPlayer.Character
+    if not char then return false end
+    for _, obj in ipairs({LocalPlayer, char}) do
+        local a = obj:GetAttribute("Stealing") or obj:GetAttribute("IsStealing")
+            or obj:GetAttribute("Carrying") or obj:GetAttribute("HoldingBrainrot")
+        if a == true or (type(a) == "string" and a ~= "") then return true end
+    end
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Tool") then
+            local n = string.lower(child.Name)
+            if n:find("brainrot") or child:GetAttribute("Brainrot") ~= nil then return true end
+        end
+    end
+    return false
+end
+
+RunService.Heartbeat:Connect(function()
+    if not config.Carry then onCarry = false return end
+    local h = isStealing()
+    if h and not onCarry then onCarry = true elseif not h and onCarry then onCarry = false end
+end)
+
+-- ─── CFRAME + BRAINROT (mobile FPS optimized) ──────────────────
+local cframeConn, lastWalkTime, lastBrainrot, lastRoundCheck = nil, 0, nil, 0
+local brainrotCache = {}
+local brainrotCacheTime = 0
+local BRAINCACHE_TTL = 0.5
+
+local function isBrainrotPart(obj)
+    if not obj:IsA("BasePart") then return false end
+    local name = obj.Name:lower()
+    local parentName = obj.Parent and obj.Parent.Name:lower() or ""
+    return name:find("brainrot") or parentName:find("brainrot")
+        or name:find("toilet") or parentName:find("toilet")
+        or name:find("skibidi") or parentName:find("skibidi")
+end
+
+local function refreshBrainrotCache()
+    local now = os.clock()
+    if now - brainrotCacheTime < BRAINCACHE_TTL then return end
+    brainrotCacheTime = now
+    brainrotCache = {}
+    pcall(function()
+        for _, obj in ipairs(Workspace:GetDescendants()) do
+            if isBrainrotPart(obj) and not obj.Anchored then table.insert(brainrotCache, obj) end
+        end
+    end)
+end
+
+local function getCarriedBrainrot(hrp)
+    refreshBrainrotCache()
+    local best, bestDist = nil, 30
+    for _, obj in ipairs(brainrotCache) do
+        if obj.Parent and obj ~= hrp then
+            local ok, d = pcall(function() return (obj.Position - hrp.Position).Magnitude end)
+            if ok and d and d < bestDist then best, bestDist = obj, d end
+        end
+    end
+    return best
+end
+
+local function moveBrainrotSmooth(brain, flat, studs)
+    if not brain or brain.Anchored then return false end
+    pcall(function()
+        if brain.CanSetNetworkOwnership and brain:CanSetNetworkOwnership() then brain:SetNetworkOwner(LocalPlayer) end
+        local tp = brain.Position + flat * studs
+        brain.CFrame = CFrame.new(tp, tp + brain.CFrame.LookVector)
+        brain.AssemblyLinearVelocity = flat * (studs / math.max(config.CFrameDelay, 0.01))
+    end)
+    return true
+end
+
+local function startCFrameWalk()
+    if cframeConn then return end
+    local stepSignal = isMobile and RunService.Heartbeat or RunService.RenderStepped
+    cframeConn = stepSignal:Connect(function()
+        local char = LocalPlayer.Character
+        if not char then return end
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if not hum or not hrp then return end
+        local mv = hum.MoveDirection
+        if mv.Magnitude <= 0.05 then return end
+        local now = os.clock()
+        if now - lastWalkTime < config.CFrameDelay then return end
+        lastWalkTime = now
+        local dir = mv.Unit
+        local flat = Vector3.new(dir.X, 0, dir.Z)
+        if flat.Magnitude > 0.01 then flat = flat.Unit else flat = dir end
+        if now - lastRoundCheck > 0.15 then
+            lastRoundCheck = now
+            local cb = getCarriedBrainrot(hrp)
+            if cb ~= lastBrainrot then
+                lastBrainrot = cb lastWalkTime = 0
+                pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+            end
+        end
+        local brain = getCarriedBrainrot(hrp)
+        if brain then moveBrainrotSmooth(brain, flat, config.CFrameStuds) end
+        local np = hrp.Position + flat * config.CFrameStuds
+        pcall(function() hrp.CFrame = CFrame.new(np, np + hrp.CFrame.LookVector) end)
+        pcall(function()
+            local tv = flat * (config.CFrameStuds / math.max(config.CFrameDelay, 0.01))
+            if hrp.AssemblyLinearVelocity.Magnitude < tv.Magnitude then hrp.AssemblyLinearVelocity = tv * 0.5 end
+        end)
+    end)
+end
+
+local function stopCFrameWalk()
+    if cframeConn then pcall(function() cframeConn:Disconnect() end) cframeConn = nil end
+    lastWalkTime = 0 lastBrainrot = nil lastRoundCheck = 0
+    local char = LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if hrp then pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end) end
+end
+
+applyWalkState = function()
+    if cframeRefresh then cframeRefresh() end
+    if config.CFrameEnabled and lagging then startCFrameWalk() else stopCFrameWalk() end
+end
+
+LocalPlayer.CharacterAdded:Connect(function()
+    lastWalkTime = 0 lastBrainrot = nil lastRoundCheck = 0
+    brainrotCache = {} brainrotCacheTime = 0
+    if cframeConn then pcall(function() cframeConn:Disconnect() end) cframeConn = nil end
+    task.wait(0.2)
+    if config.CFrameEnabled and lagging then startCFrameWalk() end
+end)
+
+task.spawn(function()
+    Workspace.DescendantAdded:Connect(function(obj)
+        if isBrainrotPart(obj) then
+            brainrotCache = {} brainrotCacheTime = 0
+            lastBrainrot = nil lastRoundCheck = 0
+        end
+    end)
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(isMobile and 0.5 or 0.3)
+        local char = LocalPlayer.Character
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hrp and lagging then
+            local brain = getCarriedBrainrot(hrp)
+            if brain ~= lastBrainrot then
+                lastBrainrot = brain lastWalkTime = 0
+                pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
+            end
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════════
+--  UI · OBSIDIAN
+-- ═══════════════════════════════════════════════════════════════
+
+local Themes = {
+    Rojo = { Base=Color3.fromRGB(30,12,23), Panel=Color3.fromRGB(42,17,34), PanelAlt=Color3.fromRGB(62,23,48), Accent=Color3.fromRGB(255,65,104), Border=Color3.fromRGB(176,54,87), Text=Color3.fromRGB(255,245,249), Muted=Color3.fromRGB(205,166,183) },
+    Azul = { Base=Color3.fromRGB(10,19,36), Panel=Color3.fromRGB(17,31,53), PanelAlt=Color3.fromRGB(25,48,77), Accent=Color3.fromRGB(74,164,255), Border=Color3.fromRGB(59,119,190), Text=Color3.fromRGB(242,248,255), Muted=Color3.fromRGB(164,192,221) },
+    Blanco = { Base=Color3.fromRGB(249,250,252), Panel=Color3.fromRGB(241,243,246), PanelAlt=Color3.fromRGB(226,230,235), Accent=Color3.fromRGB(112,120,132), Border=Color3.fromRGB(184,190,199), Text=Color3.fromRGB(34,38,44), Muted=Color3.fromRGB(105,113,124) },
+    Negro = { Base=Color3.fromRGB(4,5,7), Panel=Color3.fromRGB(12,13,16), PanelAlt=Color3.fromRGB(23,24,28), Accent=Color3.fromRGB(205,210,218), Border=Color3.fromRGB(76,81,90), Text=Color3.fromRGB(247,248,250), Muted=Color3.fromRGB(153,159,169) },
+    Rosa = { Base=Color3.fromRGB(29,11,32), Panel=Color3.fromRGB(46,18,50), PanelAlt=Color3.fromRGB(67,25,72), Accent=Color3.fromRGB(255,116,218), Border=Color3.fromRGB(168,74,155), Text=Color3.fromRGB(255,244,254), Muted=Color3.fromRGB(211,164,205) },
+}
+
+local BGUrls = {
+    Rojo = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4695.jpeg",
+    Azul = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4696.jpeg",
+    Blanco = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4697.jpeg",
+    Negro = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4699.jpeg",
+    Rosa = "https://raw.githubusercontent.com/said8739234-a11y/Fondos-de-O-HUB/refs/heads/main/IMG_4700.jpeg",
+}
+local AssetIds = { Rojo="", Azul="", Blanco="", Negro="", Rosa="" }
+
+local function colors() return Themes[state.theme] end
+
+local function mk(className, props, parent)
+    local object = Instance.new(className)
+    for k, v in pairs(props or {}) do object[k] = v end
+    if parent then object.Parent = parent end
+    return object
+end
+local function corner(parent, radius) return mk("UICorner", { CornerRadius = UDim.new(0, radius or 12) }, parent) end
+local function stroke(parent, color, thickness, transparency)
+    return mk("UIStroke", { Color = color, Thickness = thickness or 1, Transparency = transparency or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }, parent)
+end
+local function tween(obj, duration, props)
+    TweenService:Create(obj, TweenInfo.new(duration, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), props):Play()
+end
+
+local themeBindings = {}
+local function bindTheme(obj, property, colorName)
+    table.insert(themeBindings, { object = obj, property = property, colorName = colorName })
+end
+
+local function label(parent, text, position, size, textSize, font, align)
+    local o = mk("TextLabel", {
+        BackgroundTransparency = 1, Position = position, Size = size,
+        Text = text, TextColor3 = colors().Text, TextSize = textSize or 10,
+        Font = font or Enum.Font.Gotham,
+        TextXAlignment = align or Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 20, Active = false,
+    }, parent)
+    bindTheme(o, "TextColor3", "Text")
+    return o
+end
+
+local function button(parent, text, position, size, accent)
+    local o = mk("TextButton", {
+        Position = position, Size = size,
+        BackgroundColor3 = accent and colors().Accent or colors().PanelAlt,
+        BackgroundTransparency = accent and 0.12 or 0.28,
+        BorderSizePixel = 0, AutoButtonColor = true, Active = true, Selectable = true,
+        Text = text, TextColor3 = colors().Text, TextSize = 10,
+        Font = Enum.Font.GothamBold, ZIndex = 20,
+    }, parent)
+    corner(o, 9)
+    local edge = stroke(o, colors().Border, 1, 0.32)
+    bindTheme(o, "TextColor3", "Text")
+    bindTheme(o, "BackgroundColor3", accent and "Accent" or "PanelAlt")
+    bindTheme(edge, "Color", "Border")
+    return o
+end
+
+local BTN_SZ = isMobile and 38 or 30
+local ROW_H = isMobile and 40 or 33
+local INPUT_H = isMobile and 30 or 22
+local SWITCH_W = isMobile and 56 or 49
+local SWITCH_H = isMobile and 28 or 20
+local BASE_W = 280
+local BASE_H = 94
+local SCROLL_H = 155
+local MENU_TABS_H = 44
+local MENU_PAD = 7
+local MENU_H = MENU_TABS_H + SCROLL_H + MENU_PAD
+local MAIN_EXPANDED_H = BASE_H + MENU_H + 9
+
+local screen = Instance.new("ScreenGui")
+screen.Name = "ObsidianDNS"
+screen.ResetOnSpawn = false
+screen.IgnoreGuiInset = true
+screen.DisplayOrder = 999
+screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+if not pcall(function() screen.Parent = CoreGui end) then
+    screen.Parent = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function visualW() return BASE_W * config.Scale end
+local function visualH() return (state.expanded and MAIN_EXPANDED_H or BASE_H) * config.Scale end
+local function centerPos()
+    local cam = Workspace.CurrentCamera
+    local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    return UDim2.fromOffset(math.max(0, (vs.X - visualW()) / 2), math.max(0, (vs.Y - visualH()) / 2))
+end
+
+local wrapper = mk("Frame", {
+    Name = "Wrapper",
+    Position = (config.MainX and config.MainY) and UDim2.fromOffset(config.MainX, config.MainY) or centerPos(),
+    Size = UDim2.fromOffset(visualW(), visualH()),
+    BackgroundTransparency = 1, BorderSizePixel = 0, ClipsDescendants = false, ZIndex = 1, Active = true,
+}, screen)
+
+local uiScale = mk("UIScale", { Scale = config.Scale }, wrapper)
+
+local main = mk("Frame", {
+    Name = "Main", Position = UDim2.fromOffset(0, 0),
+    Size = UDim2.fromOffset(BASE_W, BASE_H),
+    BackgroundColor3 = colors().Base, BackgroundTransparency = 0.10,
+    BorderSizePixel = 0, ClipsDescendants = true, ZIndex = 1, Active = true,
+}, wrapper)
+corner(main, 16)
+local mainStroke = stroke(main, colors().Accent, 1.4, 0.12)
+bindTheme(main, "BackgroundColor3", "Base")
+bindTheme(mainStroke, "Color", "Accent")
+
+local bgImage = mk("ImageLabel", {
+    Name = "FullBackground", Size = UDim2.fromScale(1, 1),
+    BackgroundColor3 = colors().Base, Image = "", ImageTransparency = 0.02,
+    ScaleType = Enum.ScaleType.Crop, ZIndex = 2,
+}, main)
+corner(bgImage, 15)
+bindTheme(bgImage, "BackgroundColor3", "Base")
+
+local tint = mk("Frame", {
+    Name = "SoftTint", Size = UDim2.fromScale(1, 1),
+    BackgroundColor3 = colors().Base, BackgroundTransparency = 0.88,
+    BorderSizePixel = 0, ZIndex = 3,
+}, main)
+corner(tint, 15)
+bindTheme(tint, "BackgroundColor3", "Base")
+
+local sheen = mk("Frame", {
+    Position = UDim2.fromOffset(1, 1), Size = UDim2.new(1, -2, 0, 36),
+    BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.94,
+    BorderSizePixel = 0, ZIndex = 4,
+}, main)
+corner(sheen, 15)
+
+local PARTICLE_COUNT = isMobile and 8 or 18
+local particleLayer = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ClipsDescendants = true, ZIndex = 5 }, main)
+local particles = {}
+for i = 1, PARTICLE_COUNT do
+    local d = math.random(2, 4)
+    local p = mk("Frame", {
+        Size = UDim2.fromOffset(d, d), Position = UDim2.new(math.random(), 0, math.random(), 0),
+        BackgroundColor3 = colors().Accent, BackgroundTransparency = 0.70, BorderSizePixel = 0, ZIndex = 5,
+    }, particleLayer)
+    corner(p, 100)
+    table.insert(particles, p)
+    task.spawn(function()
+        task.wait(i * 0.22)
+        while p.Parent do
+            local dur = math.random(10, 16)
+            local sx = math.random(5, 95) / 100
+            local ex = math.clamp(sx + math.random(-8, 8) / 100, 0.03, 0.97)
+            p.Position = UDim2.new(sx, 0, 1.08, 0)
+            p.BackgroundTransparency = 1
+            tween(p, 1.1, { BackgroundTransparency = 0.30 })
+            tween(p, dur, { Position = UDim2.new(ex, 0, -0.12, 0) })
+            task.delay(math.max(0.8, dur - 1.4), function() if p.Parent then tween(p, 1.4, { BackgroundTransparency = 1 }) end end)
+            task.wait(dur + 0.15)
+        end
+    end)
+end
+
+-- ─── HEADER ────────────────────────────────────────────────────
+local header = mk("Frame", { Size = UDim2.new(1, 0, 0, 42), BackgroundTransparency = 1, ZIndex = 10, Active = true }, main)
+local dragHandle = mk("TextButton", {
+    Position = UDim2.fromOffset(10, 3), Size = UDim2.fromOffset(130, 36),
+    BackgroundTransparency = 1, Text = "", AutoButtonColor = false, Active = true, ZIndex = 21,
+}, header)
+
+local title = label(dragHandle, "OBSIDIAN", UDim2.fromOffset(0, 0), UDim2.new(1, 0, 0, 20), 15, Enum.Font.GothamBold)
+title.TextStrokeTransparency = 0.82
+local subtitle = label(dragHandle, "DNS", UDim2.fromOffset(1, 19), UDim2.new(1, 0, 0, 12), 7, Enum.Font.GothamBold)
+subtitle.TextTransparency = 0.05
+
+local keyButton = button(header, isMobile and "TOUCH" or state.key.Name,
+    UDim2.new(1, -(BTN_SZ * 3 + 12), 0.5, -BTN_SZ / 2), UDim2.fromOffset(BTN_SZ, BTN_SZ), false)
+keyButton.TextSize = isMobile and 7 or 9
+
+local lockButton = button(header, state.locked and "🔒" or "🔓",
+    UDim2.new(1, -(BTN_SZ * 2 + 8), 0.5, -BTN_SZ / 2), UDim2.fromOffset(BTN_SZ, BTN_SZ), false)
+lockButton.TextSize = isMobile and 14 or 12
+
+local expandButton = button(header, "+",
+    UDim2.new(1, -(BTN_SZ + 4), 0.5, -BTN_SZ / 2), UDim2.fromOffset(BTN_SZ, BTN_SZ), false)
+expandButton.TextSize = 16
+
+-- ─── MENU ──────────────────────────────────────────────────────
+local menu = mk("Frame", {
+    Name = "ExpandedMenu", Position = UDim2.fromOffset(10, 94), Size = UDim2.new(1, -20, 0, 0),
+    BackgroundColor3 = colors().Panel, BackgroundTransparency = 0.52, BorderSizePixel = 0, Visible = false, ZIndex = 12,
+}, main)
+corner(menu, 13)
+local menuStroke = stroke(menu, colors().Border, 1, 0.30)
+bindTheme(menu, "BackgroundColor3", "Panel")
+bindTheme(menuStroke, "Color", "Border")
+
+local controlsTab = button(menu, "CONTROLS", UDim2.fromOffset(7, 7), UDim2.new(0.5, -10, 0, 30), true)
+controlsTab.TextSize = 8
+local backgroundsTab = button(menu, "BACKGROUNDS", UDim2.new(0.5, 3, 0, 7), UDim2.new(0.5, -10, 0, 30), false)
+backgroundsTab.TextSize = 8
+
+local controlsPage = mk("ScrollingFrame", {
+    Position = UDim2.fromOffset(7, MENU_TABS_H), Size = UDim2.new(1, -14, 0, SCROLL_H),
+    BackgroundTransparency = 1, ZIndex = 14, BorderSizePixel = 0,
+    ScrollBarThickness = isMobile and 6 or 5, ScrollBarImageColor3 = colors().Accent,
+    CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ScrollingDirection = Enum.ScrollingDirection.Y, ClipsDescendants = true,
+}, menu)
+bindTheme(controlsPage, "ScrollBarImageColor3", "Accent")
+mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, FillDirection = Enum.FillDirection.Vertical }, controlsPage)
+
+local backgroundsPage = mk("ScrollingFrame", {
+    Position = UDim2.fromOffset(7, MENU_TABS_H), Size = UDim2.new(1, -14, 0, SCROLL_H),
+    BackgroundTransparency = 1, Visible = false, ZIndex = 14, BorderSizePixel = 0,
+    ScrollBarThickness = isMobile and 6 or 5, ScrollBarImageColor3 = colors().Accent,
+    CanvasSize = UDim2.new(0, 0, 0, 185), AutomaticCanvasSize = Enum.AutomaticSize.None,
+    ScrollingDirection = Enum.ScrollingDirection.Y, ClipsDescendants = true,
+}, menu)
+bindTheme(backgroundsPage, "ScrollBarImageColor3", "Accent")
+
+-- ─── ACTION BAR ────────────────────────────────────────────────
+local actionBar = mk("TextButton", {
+    Name = "DNSButton", Position = UDim2.fromOffset(10, 44),
+    Size = UDim2.new(1, -20, 0, isMobile and 44 or 40),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.18,
+    BorderSizePixel = 0, AutoButtonColor = true, Active = true, Selectable = true,
+    Text = "DNS · OFF", TextColor3 = colors().Text, TextSize = isMobile and 13 or 12,
+    Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Center,
+    TextYAlignment = Enum.TextYAlignment.Center, ZIndex = 500,
+}, main)
+corner(actionBar, 12)
+local actionStroke = stroke(actionBar, colors().Accent, 1.25, 0.22)
+bindTheme(actionBar, "TextColor3", "Text")
+bindTheme(actionBar, "BackgroundColor3", "PanelAlt")
+bindTheme(actionStroke, "Color", "Accent")
+
+-- ─── TABS ──────────────────────────────────────────────────────
+local function setTab(tabName)
+    state.tab = tabName config.Tab = tabName
+    controlsPage.Visible = tabName == "Controls"
+    backgroundsPage.Visible = tabName == "Backgrounds"
+    controlsTab.BackgroundTransparency = tabName == "Controls" and 0.10 or 0.38
+    backgroundsTab.BackgroundTransparency = tabName == "Backgrounds" and 0.10 or 0.38
+    controlsTab.BackgroundColor3 = tabName == "Controls" and colors().Accent or colors().PanelAlt
+    backgroundsTab.BackgroundColor3 = tabName == "Backgrounds" and colors().Accent or colors().PanelAlt
+end
+controlsTab.MouseButton1Click:Connect(function() setTab("Controls") saveConfig() end)
+backgroundsTab.MouseButton1Click:Connect(function() setTab("Backgrounds") saveConfig() end)
+
+-- ─── ROW HELPERS ───────────────────────────────────────────────
+local switchRefreshers = {}
+
+local function row(parent, text, height, order)
+    local h = mk("Frame", {
+        Size = UDim2.new(1, 0, 0, height or ROW_H), LayoutOrder = order or 0,
+        BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.36,
+        BorderSizePixel = 0, ZIndex = 15, Active = true,
+    }, parent)
+    corner(h, 9)
+    local e = stroke(h, colors().Border, 1, 0.56)
+    bindTheme(h, "BackgroundColor3", "PanelAlt")
+    bindTheme(e, "Color", "Border")
+    label(h, text, UDim2.fromOffset(10, 0), UDim2.new(0.55, 0, 1, 0), isMobile and 10 or 9, Enum.Font.GothamBold)
+    return h
+end
+
+local function makeSwitch(parent, initial, onChanged)
+    local value = initial or false
+    local track = mk("TextButton", {
+        Position = UDim2.new(1, -(SWITCH_W + 10), 0.5, -SWITCH_H / 2),
+        Size = UDim2.fromOffset(SWITCH_W, SWITCH_H),
+        BackgroundColor3 = colors().Base, BackgroundTransparency = 0.15,
+        BorderSizePixel = 0, Text = "", AutoButtonColor = true, Active = true, ZIndex = 18,
+    }, parent)
+    corner(track, 14)
+    local knob = mk("Frame", {
+        Position = UDim2.fromOffset(3, 3), Size = UDim2.fromOffset(SWITCH_H - 6, SWITCH_H - 6),
+        BackgroundColor3 = colors().Muted, BorderSizePixel = 0, ZIndex = 19,
+    }, track)
+    corner(knob, 10)
+    bindTheme(track, "BackgroundColor3", "Base")
+    local function refresh()
+        tween(knob, 0.16, {
+            Position = UDim2.fromOffset(value and (SWITCH_W - SWITCH_H + 3) or 3, 3),
+            BackgroundColor3 = value and colors().Text or colors().Muted,
+        })
+        tween(track, 0.16, { BackgroundColor3 = value and colors().Accent or colors().Base })
+    end
+    local function setValue(v)
+        local nv = (v == true)
+        if value == nv then return end
+        value = nv refresh()
+        if onChanged then onChanged(value) end
+    end
+    track.MouseButton1Click:Connect(function() setValue(not value) end)
+    refresh()
+    table.insert(switchRefreshers, refresh)
+    return function() return value end, setValue, refresh
+end
+
+local function inputBox(parent, x, w, defaultText)
+    local box = mk("TextBox", {
+        Position = UDim2.new(1, x, 0.5, -INPUT_H / 2), Size = UDim2.fromOffset(w, INPUT_H),
+        BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20,
+        BorderSizePixel = 0, Text = defaultText, PlaceholderText = "Value",
+        TextColor3 = colors().Text, PlaceholderColor3 = colors().Muted,
+        TextSize = isMobile and 12 or 11, Font = Enum.Font.GothamBold,
+        ClearTextOnFocus = false, Active = true,
+        TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 17,
+    }, parent)
+    corner(box, 8)
+    local e = stroke(box, colors().Border, 1, 0.50)
+    bindTheme(box, "BackgroundColor3", "PanelAlt")
+    bindTheme(box, "TextColor3", "Text")
+    bindTheme(e, "Color", "Border")
+    return box
+end
+
+-- ─── MODE V1/V2/V3 ─────────────────────────────────────────────
+local modeRow = row(controlsPage, "MODE", ROW_H, 1)
+local v1Btn = button(modeRow, "V1", UDim2.new(1, -138, 0.5, -INPUT_H / 2), UDim2.fromOffset(40, INPUT_H), config.Mode == "V1")
+v1Btn.TextSize = 9
+local v2Btn = button(modeRow, "V2", UDim2.new(1, -95, 0.5, -INPUT_H / 2), UDim2.fromOffset(40, INPUT_H), config.Mode == "V2")
+v2Btn.TextSize = 9
+local v3Btn = button(modeRow, "V3", UDim2.new(1, -52, 0.5, -INPUT_H / 2), UDim2.fromOffset(40, INPUT_H), config.Mode == "V3")
+v3Btn.TextSize = 9
+
+local powerRow = row(controlsPage, "POWER", ROW_H, 2)
+powerBox = inputBox(powerRow, -138, 128, currentPowerText())
+
+local delayRow = row(controlsPage, "DELAY", ROW_H, 3)
+delayBox = inputBox(delayRow, -138, 128, currentDelayText())
+
+local keyRow = row(controlsPage, "KEYBIND", ROW_H, 4)
+local keyRowButton = button(keyRow, isMobile and "TOUCH · TAP BAR" or "",
+    UDim2.new(1, -138, 0.5, -INPUT_H / 2), UDim2.fromOffset(128, INPUT_H), false)
+keyRowButton.TextSize = 8
+
+local cframeHolder = row(controlsPage, "CFRAME", ROW_H, 5)
+local customHolder = row(controlsPage, "CUSTOM CFRAME", ROW_H, 6)
+
+local customFields = mk("Frame", {
+    Size = UDim2.new(1, 0, 0, isMobile and 60 or 54), LayoutOrder = 7,
+    BackgroundTransparency = 1, Visible = state.customCFrame, ZIndex = 15,
+}, controlsPage)
+
+label(customFields, "STUNS", UDim2.fromOffset(0, 0), UDim2.fromOffset(115, 16), 8, Enum.Font.GothamBold)
+local stunsBox = mk("TextBox", {
+    Position = UDim2.fromOffset(0, 18), Size = UDim2.fromOffset(115, 34),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20, BorderSizePixel = 0,
+    Text = state.stuns, TextColor3 = colors().Text, TextSize = isMobile and 12 or 10,
+    Font = Enum.Font.GothamBold, ClearTextOnFocus = false, Active = true,
+    TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 17,
+}, customFields)
+corner(stunsBox, 8)
+local stunsEdge = stroke(stunsBox, colors().Border, 1, 0.50)
+bindTheme(stunsBox, "BackgroundColor3", "PanelAlt")
+bindTheme(stunsBox, "TextColor3", "Text")
+bindTheme(stunsEdge, "Color", "Border")
+
+label(customFields, "SS DELAY", UDim2.fromOffset(125, 0), UDim2.fromOffset(115, 16), 8, Enum.Font.GothamBold)
+local delaySSBox = mk("TextBox", {
+    Position = UDim2.fromOffset(125, 18), Size = UDim2.fromOffset(115, 34),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20, BorderSizePixel = 0,
+    Text = state.delay, TextColor3 = colors().Text, TextSize = isMobile and 12 or 10,
+    Font = Enum.Font.GothamBold, ClearTextOnFocus = false, Active = true,
+    TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 17,
+}, customFields)
+corner(delaySSBox, 8)
+local dssEdge = stroke(delaySSBox, colors().Border, 1, 0.50)
+bindTheme(delaySSBox, "BackgroundColor3", "PanelAlt")
+bindTheme(delaySSBox, "TextColor3", "Text")
+bindTheme(dssEdge, "Color", "Border")
+
+local streamHolder = row(controlsPage, "STREAM", ROW_H, 8)
+local carryHolder = row(controlsPage, "CARRY", ROW_H, 9)
+local sizeRow = row(controlsPage, "SIZE", ROW_H, 10)
+
+local sizeMinus = mk("TextButton", {
+    Position = UDim2.new(1, -138, 0.5, -14), Size = UDim2.fromOffset(38, 28),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20, BorderSizePixel = 0,
+    Text = "−", TextColor3 = colors().Text, TextSize = 14, Font = Enum.Font.GothamBold,
+    AutoButtonColor = true, Active = true, ZIndex = 18,
+}, sizeRow)
+corner(sizeMinus, 8)
+bindTheme(sizeMinus, "BackgroundColor3", "PanelAlt")
+bindTheme(sizeMinus, "TextColor3", "Text")
+
+local scaleLabel = mk("TextLabel", {
+    Position = UDim2.new(1, -94, 0.5, -14), Size = UDim2.fromOffset(52, 28),
+    BackgroundColor3 = colors().Base, BackgroundTransparency = 0.15, BorderSizePixel = 0,
+    Text = math.floor(config.Scale * 100 + 0.5) .. "%", TextColor3 = colors().Text,
+    TextSize = 11, Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Center, TextYAlignment = Enum.TextYAlignment.Center, ZIndex = 18,
+}, sizeRow)
+corner(scaleLabel, 8)
+bindTheme(scaleLabel, "BackgroundColor3", "Base")
+bindTheme(scaleLabel, "TextColor3", "Text")
+
+local sizePlus = mk("TextButton", {
+    Position = UDim2.new(1, -38, 0.5, -14), Size = UDim2.fromOffset(38, 28),
+    BackgroundColor3 = colors().PanelAlt, BackgroundTransparency = 0.20, BorderSizePixel = 0,
+    Text = "+", TextColor3 = colors().Text, TextSize = 14, Font = Enum.Font.GothamBold,
+    AutoButtonColor = true, Active = true, ZIndex = 18,
+}, sizeRow)
+corner(sizePlus, 8)
+bindTheme(sizePlus, "BackgroundColor3", "PanelAlt")
+bindTheme(sizePlus, "TextColor3", "Text")
+
+-- ─── SWITCHES ──────────────────────────────────────────────────
+local getCFrame, setCFrame, cframeRefreshFn = makeSwitch(cframeHolder, state.cframe, function(v)
+    config.CFrameEnabled = v state.cframe = v
+    if applyWalkState then applyWalkState() end
+    saveConfig()
+end)
+cframeRefresh = cframeRefreshFn
+
+makeSwitch(customHolder, state.customCFrame, function(v)
+    state.customCFrame = v config.CustomCFrame = v
+    if v then
+        config.CFrameStuds = math.max(1, math.floor(tonumber(state.stuns) or 2))
+        config.CFrameDelay = math.max(0, tonumber(state.delay) or 0.18)
+        config.CustomStuns = config.CFrameStuds config.CustomDelay = config.CFrameDelay
+    else
+        config.CFrameStuds = 2 config.CFrameDelay = 0.18
+    end
+    if stunsBox then stunsBox.Text = tostring(config.CFrameStuds) end
+    if delaySSBox then delaySSBox.Text = tostring(config.CFrameDelay) end
+    state.stuns = tostring(config.CFrameStuds) state.delay = tostring(config.CFrameDelay)
+    customFields.Visible = v
+    saveConfig()
+end)
+
+makeSwitch(streamHolder, config.Streamer, function(v)
+    config.Streamer = v
+    if refreshValueBoxes then refreshValueBoxes() end
+    saveConfig()
+end)
+
+makeSwitch(carryHolder, config.Carry, function(v)
+    config.Carry = v
+    if not v then onCarry = false end
+    saveConfig()
+end)
+
+-- ─── MODE SWITCHING ────────────────────────────────────────────
+refreshModeRows = function()
+    local isV2 = (config.Mode == "V2")
+    streamHolder.Visible = not isV2
+    carryHolder.Visible = not isV2
+    v1Btn.BackgroundColor3 = (config.Mode == "V1") and colors().Accent or colors().PanelAlt
+    v2Btn.BackgroundColor3 = (config.Mode == "V2") and colors().Accent or colors().PanelAlt
+    v3Btn.BackgroundColor3 = (config.Mode == "V3") and colors().Accent or colors().PanelAlt
+    if refreshValueBoxes then refreshValueBoxes() end
+end
+
+local function setMode(mode)
+    if mode == config.Mode then return end
+    config.Mode = mode state.mode = config.Mode
+    v1Cache = nil v1CacheKey = nil
+    v2Cache = nil v2CacheKey = nil
+    v3Cache = nil v3CacheKey = nil
+    refreshModeRows()
+    saveConfig()
+end
+
+v1Btn.MouseButton1Click:Connect(function() setMode("V1") end)
+v2Btn.MouseButton1Click:Connect(function() setMode("V2") end)
+v3Btn.MouseButton1Click:Connect(function() setMode("V3") end)
+
+refreshValueBoxes = function()
+    if config.Streamer and config.Mode ~= "V2" then
+        powerBox.Text = MASK delayBox.Text = MASK
+        powerBox.TextEditable = false delayBox.TextEditable = false
+    else
+        powerBox.Text = currentPowerText() delayBox.Text = currentDelayText()
+        powerBox.TextEditable = true delayBox.TextEditable = true
+    end
+end
+
+-- ─── BACKGROUNDS ───────────────────────────────────────────────
+label(backgroundsPage, "CHOOSE A BACKGROUND", UDim2.fromOffset(2, 0), UDim2.new(1, -4, 0, 16), 8, Enum.Font.GothamBold)
+label(backgroundsPage, "The background fills the entire window.", UDim2.fromOffset(2, 14), UDim2.new(1, -4, 0, 13), 7, Enum.Font.Gotham)
+
+local themeCardInfo = {}
+local themeOrder = { "Rojo", "Azul", "Blanco", "Negro", "Rosa" }
+local cardPos = {
+    UDim2.fromOffset(1, 34), UDim2.fromOffset(122, 34),
+    UDim2.fromOffset(1, 82), UDim2.fromOffset(122, 82),
+    UDim2.fromOffset(1, 130),
+}
+
+for idx, tName in ipairs(themeOrder) do
+    local th = Themes[tName]
+    local card = mk("TextButton", {
+        Position = cardPos[idx], Size = UDim2.fromOffset(113, 43),
+        BackgroundColor3 = th.Base, BorderSizePixel = 0, Text = "",
+        AutoButtonColor = true, Active = true, ClipsDescendants = true, ZIndex = 16,
+    }, backgroundsPage)
+    corner(card, 9)
+    mk("UIGradient", {
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, th.Base),
+            ColorSequenceKeypoint.new(0.55, th.PanelAlt),
+            ColorSequenceKeypoint.new(1, th.Accent),
+        }),
+        Rotation = 24,
+    }, card)
+    local preview = mk("ImageLabel", {
+        Name = "ThemePreview", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1,
+        Image = "", ImageTransparency = 0.06, ScaleType = Enum.ScaleType.Crop, Active = false, ZIndex = 17,
+    }, card)
+    corner(preview, 9)
+    local shade = mk("Frame", {
+        Size = UDim2.fromScale(1, 1), BackgroundColor3 = th.Base,
+        BackgroundTransparency = 0.67, BorderSizePixel = 0, Active = false, ZIndex = 18,
+    }, card)
+    corner(shade, 9)
+    local footer = mk("Frame", {
+        Position = UDim2.new(0, 0, 1, -17), Size = UDim2.new(1, 0, 0, 17),
+        BackgroundColor3 = tName == "Blanco" and th.PanelAlt or th.Base,
+        BackgroundTransparency = tName == "Blanco" and 0.08 or 0.26,
+        BorderSizePixel = 0, Active = false, ZIndex = 19,
+    }, card)
+    corner(footer, 7)
+    mk("TextLabel", {
+        Position = UDim2.fromOffset(7, 0), Size = UDim2.new(1, -14, 1, 0),
+        BackgroundTransparency = 1, Text = tName:upper(),
+        TextColor3 = tName == "Blanco" and th.Text or Color3.new(1, 1, 1),
+        TextSize = 8, Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Center,
+        Active = false, ZIndex = 20,
+    }, footer)
+    local edge = stroke(card, th.Accent, 1.25, tName == state.theme and 0.02 or 0.48)
+    table.insert(themeCardInfo, { name = tName, stroke = edge, preview = preview, shade = shade, footer = footer })
+    card.MouseButton1Click:Connect(function()
+        state.theme = tName config.Theme = tName
+        for _, b in ipairs(themeBindings) do
+            if b.object and b.object.Parent then pcall(function() b.object[b.property] = colors()[b.colorName] end) end
+        end
+        tint.BackgroundColor3 = colors().Base
+        for _, p in ipairs(particles) do p.BackgroundColor3 = colors().Accent end
+        for _, info in ipairs(themeCardInfo) do
+            info.stroke.Color = info.name == state.theme and colors().Accent or Themes[info.name].Border
+            info.stroke.Transparency = info.name == state.theme and 0.02 or 0.48
+        end
+        setTab(state.tab)
+        for _, rf in ipairs(switchRefreshers) do rf() end
+        if refreshModeRows then refreshModeRows() end
+        updateMainState() updateLockState() updateKeyDisplay() setThemeImage(tName) saveConfig()
+    end)
+end
+
+-- ─── IMAGE LOADER ──────────────────────────────────────────────
+local loadedImages = {}
+local function gf(name)
+    local r = nil
+    pcall(function() r = _G[name] end)
+    if r == nil then
+        local g = nil
+        pcall(function() g = getgenv end)
+        if type(g) == "function" then pcall(function() r = g()[name] end) end
+    end
+    return r
+end
+
+local reqFn = gf("request") or gf("http_request")
+local assetFn = gf("getcustomasset") or gf("getsynasset")
+local writeFn = gf("writefile")
+local isfileFn = gf("isfile")
+local mkdirFn = gf("makefolder")
+local isdirFn = gf("isfolder")
+
+local function fetchImage(name)
+    if type(reqFn) ~= "function" or type(assetFn) ~= "function" or type(writeFn) ~= "function" then return nil end
+    local folder = "ObsidianDNS"
+    local path = folder .. "/" .. name:lower() .. ".jpg"
+    pcall(function()
+        if type(isdirFn) == "function" and type(mkdirFn) == "function" and not isdirFn(folder) then mkdirFn(folder) end
+    end)
+    local exists = false
+    if type(isfileFn) == "function" then pcall(function() exists = isfileFn(path) end) end
+    if not exists then
+        local ok, resp = pcall(function() return reqFn({ Url = BGUrls[name], Method = "GET" }) end)
+        if not ok or type(resp) ~= "table" or type(resp.Body) ~= "string" or #resp.Body == 0 then return nil end
+        if not pcall(function() writeFn(path, resp.Body) end) then return nil end
+    end
+    local ok, asset = pcall(function() return assetFn(path) end)
+    if ok and type(asset) == "string" then return asset end
+    return nil
+end
+
+setThemeImage = function(name)
+    local img = loadedImages[name]
+    if not img and AssetIds[name] ~= "" then img = AssetIds[name] end
+    bgImage.Image = img or "" bgImage.ImageTransparency = img and 0.02 or 1
+    tint.BackgroundColor3 = colors().Base tint.BackgroundTransparency = img and 0.88 or 0.24
+    for _, info in ipairs(themeCardInfo) do
+        local pi = loadedImages[info.name]
+        if not pi and AssetIds[info.name] ~= "" then pi = AssetIds[info.name] end
+        info.preview.Image = pi or "" info.preview.ImageTransparency = pi and 0.04 or 1
+        info.preview.BackgroundColor3 = Themes[info.name].Base
+        info.shade.BackgroundColor3 = Themes[info.name].Base
+        info.footer.BackgroundColor3 = info.name == "Blanco" and Themes[info.name].PanelAlt or Themes[info.name].Base
+    end
+end
+
+-- ─── STATE UPDATES ─────────────────────────────────────────────
+updateMainState = function()
+    local a = state.enabled
+    actionBar.Text = "DNS " .. config.Mode .. (a and " · ON" or " · OFF")
+    actionBar.TextColor3 = a and Color3.new(1, 1, 1) or colors().Text
+    actionBar.BackgroundColor3 = a and colors().Accent or colors().PanelAlt
+    actionBar.BackgroundTransparency = a and 0.05 or 0.18
+    actionStroke.Color = colors().Accent
+    actionStroke.Transparency = a and 0.02 or 0.22
+end
+
+updateLockState = function()
+    lockButton.Text = state.locked and "🔒" or "🔓"
+    lockButton.BackgroundColor3 = state.locked and colors().Accent or colors().PanelAlt
+end
+
+updateKeyDisplay = function()
+    if isMobile then
+        keyButton.Text = "TOUCH"
+        keyRowButton.Text = "TOUCH · TAP BAR"
+    else
+        local kn = tostring(state.key):gsub("Enum.KeyCode%.", "")
+        keyButton.Text = state.capturingKey and "..." or kn
+        keyRowButton.Text = state.capturingKey and "PRESS A KEY" or (kn .. "  ·  PC / GAMEPAD")
+    end
+end
+
+-- ─── EXPAND / SCALE ────────────────────────────────────────────
+local applyScale = nil
+
+local function setExpanded(exp)
+    state.expanded = exp config.Expanded = exp
+    expandButton.Text = exp and "−" or "+"
+    menu.Visible = true
+    local s = config.Scale
+    local targetH = exp and MAIN_EXPANDED_H or BASE_H
+    tween(main, 0.23, { Size = UDim2.fromOffset(BASE_W, targetH) })
+    tween(wrapper, 0.23, { Size = UDim2.fromOffset(BASE_W * s, targetH * s) })
+    tween(menu, 0.23, { Size = exp and UDim2.new(1, -20, 0, MENU_H) or UDim2.new(1, -20, 0, 0) })
+    if not exp then task.delay(0.24, function() if not state.expanded then menu.Visible = false end end) end
+    task.delay(0.3, function() if applyScale then applyScale() end end)
+end
+
+applyScale = function()
+    local s = config.Scale uiScale.Scale = s
+    local h = state.expanded and MAIN_EXPANDED_H or BASE_H
+    main.Size = UDim2.fromOffset(BASE_W, h)
+    wrapper.Size = UDim2.fromOffset(BASE_W * s, h * s)
+    local cam = Workspace.CurrentCamera
+    local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    local vw, vh = visualW(), visualH()
+    local cx = math.clamp(wrapper.Position.X.Offset, 0, math.max(0, vs.X - vw))
+    local cy = math.clamp(wrapper.Position.Y.Offset, 0, math.max(0, vs.Y - vh))
+    wrapper.Position = UDim2.fromOffset(cx, cy)
+    config.MainX = cx config.MainY = cy
+end
+
+local function stepScale(delta)
+    config.Scale = math.clamp(math.floor((config.Scale + delta) * 100 + 0.5) / 100, 0.5, 2.0)
+    scaleLabel.Text = math.floor(config.Scale * 100 + 0.5) .. "%"
+    applyScale() saveConfig()
+end
+
+sizeMinus.MouseButton1Click:Connect(function() stepScale(-0.05) end)
+sizePlus.MouseButton1Click:Connect(function() stepScale(0.05) end)
+expandButton.MouseButton1Click:Connect(function() setExpanded(not state.expanded) saveConfig() end)
+
+-- ─── FIRE LOOP (same payload/delay mobile + PC) ─────────────────
+local function paintRunning() state.enabled = true if updateMainState then updateMainState() end end
+local function paintIdle() state.enabled = false if updateMainState then updateMainState() end end
+
+local function startLagging()
+    if lagging then return end
+    lagging = true
+    paintRunning()
+    if applyWalkState then applyWalkState() end
+    lagThread = task.spawn(function()
+        local errCount = 0
+        while lagging do
+            local ev = resolveEvent()
+            if not ev then
+                task.wait(0.5)
+            else
+                local d
+                if config.Mode == "V2" then d = config.V2Delay
+                elseif config.Mode == "V3" then d = onCarry and config.CarryDelay or config.V3Delay
+                else d = onCarry and config.CarryDelay or config.V1Delay end
+                local payload = buildCurrentPayload()
+                local ok = pcall(function() ev:FireServer(payload) end)
+                if ok then errCount = 0
+                else
+                    errCount = errCount + 1
+                    if errCount > 20 then errCount = 0 Event = nil end
+                end
+                task.wait(d)
+            end
+        end
+    end)
+end
+
+local function stopLagging()
+    if not lagging then return end
+    lagging = false
+    paintIdle()
+    if lagThread then pcall(function() task.cancel(lagThread) end) lagThread = nil end
+    if applyWalkState then applyWalkState() end
+end
+
+-- ─── STABLE TOGGLE ─────────────────────────────────────────────
+local lastToggleTime = 0
+local consumedByInputBegan = false
+
+local function safeToggle()
+    local now = tick()
+    if now - lastToggleTime < 0.05 then return end
+    lastToggleTime = now
+    if lagging then stopLagging() else startLagging() end
+end
+
+-- ─── WIRING ────────────────────────────────────────────────────
+actionBar.MouseButton1Click:Connect(function()
+    if consumedByInputBegan then consumedByInputBegan = false return end
+    safeToggle()
+end)
+
+UserInputService.InputBegan:Connect(function(input)
+    if input.UserInputType ~= Enum.UserInputType.MouseButton1
+        and input.UserInputType ~= Enum.UserInputType.Touch then return end
+    local pos = Vector2.new(input.Position.X, input.Position.Y)
+    local ap = actionBar.AbsolutePosition
+    local as = actionBar.AbsoluteSize
+    if not (pos.X >= ap.X and pos.X <= ap.X + as.X
+        and pos.Y >= ap.Y and pos.Y <= ap.Y + as.Y) then return end
+    if consumedByInputBegan then return end
+    consumedByInputBegan = true
+    task.delay(1.0, function() consumedByInputBegan = false end)
+    safeToggle()
+end)
+
+lockButton.MouseButton1Click:Connect(function()
+    state.locked = not state.locked config.MainLocked = state.locked
+    updateLockState() saveConfig()
+end)
+
+powerBox.FocusLost:Connect(function()
+    if config.Streamer and config.Mode ~= "V2" then refreshValueBoxes() return end
+    if config.Mode == "V2" then
+        local v = parsePowerV2(powerBox.Text)
+        if v then config.V2Power = v v2Cache = nil v2CacheKey = nil end
+    elseif config.Mode == "V3" then
+        local v = parsePowerBytes(powerBox.Text)
+        if v then config.V3Power = v v3Cache = nil v3CacheKey = nil end
+    else
+        local v = parsePowerBytes(powerBox.Text)
+        if v then config.V1Power = v v1Cache = nil v1CacheKey = nil end
+    end
+    refreshValueBoxes() saveConfig()
+end)
+
+delayBox.FocusLost:Connect(function()
+    if config.Streamer and config.Mode ~= "V2" then refreshValueBoxes() return end
+    local v = tonumber(delayBox.Text)
+    if v and v > 0 then
+        if config.Mode == "V2" then config.V2Delay = math.clamp(v, 0.01, 2.0)
+        elseif config.Mode == "V3" then config.V3Delay = math.clamp(v, 0.01, 10)
+        else config.V1Delay = math.clamp(v, 0.01, 10) end
+    end
+    refreshValueBoxes() saveConfig()
+end)
+
+stunsBox.FocusLost:Connect(function()
+    local v = tonumber(stunsBox.Text)
+    if v and v > 0 then
+        config.CFrameStuds = math.max(1, math.floor(v))
+        config.CustomStuns = config.CFrameStuds
+        state.stuns = tostring(config.CFrameStuds)
+    end
+    stunsBox.Text = state.stuns saveConfig()
+end)
+
+delaySSBox.FocusLost:Connect(function()
+    local v = tonumber(delaySSBox.Text)
+    if v and v > 0 then
+        config.CFrameDelay = math.max(0, v)
+        config.CustomDelay = config.CFrameDelay
+        state.delay = tostring(config.CFrameDelay)
+    end
+    delaySSBox.Text = state.delay saveConfig()
+end)
+
+if not isMobile then
+    local function beginCapture() state.capturingKey = true updateKeyDisplay() end
+    keyButton.MouseButton1Click:Connect(beginCapture)
+    keyRowButton.MouseButton1Click:Connect(beginCapture)
+    UserInputService.InputBegan:Connect(function(input, processed)
+        if state.capturingKey then
+            if input.KeyCode and input.KeyCode ~= Enum.KeyCode.Unknown then
+                state.key = input.KeyCode config.Keybind = input.KeyCode.Name
+                state.capturingKey = false updateKeyDisplay() saveConfig()
+            end
+            return
+        end
+        if not processed and input.KeyCode == state.key then safeToggle() end
+    end)
+else
+    keyButton.MouseButton1Click:Connect(safeToggle)
+    keyRowButton.MouseButton1Click:Connect(safeToggle)
+end
+
+-- ─── DRAG ──────────────────────────────────────────────────────
+local dragging = false local dragInput = nil local dragStart = nil local startPosition = nil
+
+local function clampPos(pos)
+    local cam = Workspace.CurrentCamera
+    local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+    local vw, vh = visualW(), visualH()
+    local x = math.clamp(pos.X.Offset + pos.X.Scale * vs.X, 0, math.max(0, vs.X - vw))
+    local y = math.clamp(pos.Y.Offset + pos.Y.Scale * vs.Y, 0, math.max(0, vs.Y - vh))
+    return UDim2.fromOffset(x, y)
+end
+
+dragHandle.InputBegan:Connect(function(input)
+    if state.locked then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true dragStart = input.Position startPosition = wrapper.Position
+        input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+    end
+end)
+
+dragHandle.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if not dragging or state.locked or input ~= dragInput then return end
+    local delta = input.Position - dragStart
+    wrapper.Position = clampPos(UDim2.new(
+        startPosition.X.Scale, startPosition.X.Offset + delta.X,
+        startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
+    ))
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+        dragging = false
+        config.MainX = wrapper.Position.X.Offset config.MainY = wrapper.Position.Y.Offset
+        saveConfig()
+    end
+end)
+
+task.spawn(function()
+    while screen and screen.Parent do
+        task.wait(1)
+        local ap = wrapper.AbsolutePosition local sz = wrapper.AbsoluteSize
+        local cam = Workspace.CurrentCamera
+        local vs = cam and cam.ViewportSize or Vector2.new(1920, 1080)
+        if ap.X + sz.X < 0 or ap.X > vs.X or ap.Y + sz.Y < 0 or ap.Y > vs.Y then
+            wrapper.Position = centerPos()
+        end
+    end
+end)
+
+-- ─── PERSISTENCE ───────────────────────────────────────────────
+task.spawn(function()
+    while true do
+        task.wait(2)
+        config.MainX = wrapper.Position.X.Offset config.MainY = wrapper.Position.Y.Offset
+        config.Expanded = state.expanded config.Tab = state.tab
+        config.MainLocked = state.locked config.Theme = state.theme
+        config.Keybind = tostring(state.key):gsub("Enum.KeyCode%.", "")
+        config.CustomStuns = tonumber(state.stuns) or config.CustomStuns
+        config.CustomDelay = tonumber(state.delay) or config.CustomDelay
+        config.CFrameEnabled = state.cframe config.CustomCFrame = state.customCFrame
+        config.Mode = state.mode
+        saveConfig()
+    end
+end)
+
+pcall(function() screen.Destroying:Connect(function() saveConfig() end) end)
+pcall(function() screen.AncestryChanged:Connect(function(_, parent) if not parent then saveConfig() end end) end)
+pcall(function() Players.PlayerRemoving:Connect(function(plr) if plr == LocalPlayer then saveConfig() end end) end)
+
+for tName in pairs(BGUrls) do
+    task.spawn(function()
+        local img = fetchImage(tName)
+        if img then
+            loadedImages[tName] = img
+            for _, info in ipairs(themeCardInfo) do
+                if info.name == tName then
+                    info.preview.Image = img
+                    info.preview.ImageTransparency = 0.04
+                end
+            end
+            if state.theme == tName then setThemeImage(tName) end
+        end
+    end)
+end
+
+-- ─── INIT ──────────────────────────────────────────────────────
+setTab(state.tab)
+updateLockState()
+updateKeyDisplay()
+setThemeImage(state.theme)
+refreshModeRows()
+refreshValueBoxes()
+updateMainState()
+setExpanded(state.expanded)
+scaleLabel.Text = math.floor(config.Scale * 100 + 0.5) .. "%"
+applyScale()
+saveConfig()
