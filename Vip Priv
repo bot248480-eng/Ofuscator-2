@@ -1,7 +1,15 @@
--- Mobile startup diagnostics wrapper. The hub body remains unchanged except the
--- Anti Delivery Failed speed value (12) and guarded PlayerGui startup path.
-(function()
+;(function()
     local __FH_RUN_OK, __FH_RUN_ERROR = xpcall(function()
+-- Delta/mobile-safe executor environment lookup.
+local function __FHGetEnv()
+    if type(getgenv) == "function" then
+        local ok, value = pcall(getgenv)
+        if ok and type(value) == "table" then return value end
+    end
+    if type(shared) == "table" then return shared end
+    return _G
+end
+
 -- NO NAME PURPLE: original game-specific functions and independent windows preserved.
 -- UI patch: Intruder Alarm removed; compact scrollable panels; integrated Normal/Carry/Cloak speed profiles.
 -- Run in the same compatible client executor/environment as the original source.
@@ -9,7 +17,7 @@
 -- such as getconnections / fireproximityprompt (with native prompt fallback paths).
 -- One-time compatibility with earlier branded builds; live names use FUNHUB/FH.
 do
-    local env = (type(getgenv) == "function" and getgenv()) or _G
+    local env = __FHGetEnv()
     local old = "iCollectPro"
     for _, scope in ipairs({ env, _G }) do
         scope[old .. "_SemiTP_Gen"] = (tonumber(scope[old .. "_SemiTP_Gen"]) or 0) + 1
@@ -31,7 +39,7 @@ end
 
 _G.FUNHUB_SemiTP_Executed = true
 
-local FUNHUB_ENV = (type(getgenv) == "function" and getgenv()) or _G
+local FUNHUB_ENV = __FHGetEnv()
 FUNHUB_ENV.__semiTpGen = (tonumber(FUNHUB_ENV.__semiTpGen) or 0) + 1
 FUNHUB_ENV.FUNHUB_SemiTP_Gen = (tonumber(FUNHUB_ENV.FUNHUB_SemiTP_Gen) or 0) + 1
 local FUNHUB_GEN = FUNHUB_ENV.FUNHUB_SemiTP_Gen
@@ -86,12 +94,9 @@ pcall(function()
     local platform = UserInputService:GetPlatform()
     platformIsMobile = platform == Enum.Platform.IOS or platform == Enum.Platform.Android
 end)
-local compactViewport = math.min(initialViewport.X, initialViewport.Y) <= 900
-    and math.max(initialViewport.X, initialViewport.Y) <= 1400
-local IsMobile = UserInputService.TouchEnabled == true or platformIsMobile
-    or compactViewport
-    or (not UserInputService.MouseEnabled and math.min(initialViewport.X, initialViewport.Y) <= 900)
-    or (initialViewport.X <= 820 and initialViewport.Y >= initialViewport.X)
+-- This build is specifically for iOS / Android executors. Do not let a
+-- temporarily incorrect TouchEnabled / GetPlatform result switch it to desktop.
+local IsMobile = true
 
 -- Touch input is delivered through TouchMoved on phones/tablets. Do not rely
 -- on InputChanged for touch: some mobile clients/executors do not forward it.
@@ -119,21 +124,12 @@ end
 -- injected ScreenGui will actually render there on every mobile executor.
 local playerGui = player:FindFirstChildOfClass("PlayerGui")
     or player:WaitForChild("PlayerGui", 10)
-local successCore, _ = pcall(function()
-    local test = Instance.new("Folder")
-    test.Parent = CoreGui
-    test:Destroy()
-end)
-local safeGuiTarget = (IsMobile and playerGui) or (successCore and CoreGui) or playerGui or CoreGui
+-- Mobile executors can return a valid gethui/CoreGui parent that is not
+-- actually rendered over the game. Keep every ScreenGui under PlayerGui.
+local safeGuiTarget = playerGui or CoreGui
 
 local function getGuiParent()
-    if IsMobile then return playerGui or safeGuiTarget end
-    local getter = gethui
-    if type(getter) == "function" then
-        local ok, target = pcall(getter)
-        if ok and target then return target end
-    end
-    return safeGuiTarget
+    return playerGui or safeGuiTarget
 end
 
 pcall(function()
@@ -4589,7 +4585,11 @@ MainAllowBtn.Activated:Connect(function()
             end
         end
     end
-    if target then fireproximityprompt(target) end
+    if target and type(fireproximityprompt) == "function" then
+        pcall(fireproximityprompt, target)
+    else
+        U.notify("Allow / Disallow", "No compatible prompt action is available")
+    end
 end)
 
 local ProgressGui = Instance.new("ScreenGui")
@@ -8731,9 +8731,6 @@ local parentOK = pcall(function() gui.Parent = guiParent end)
 if not parentOK or not gui.Parent then
     pcall(function() gui.Parent = playerGui or safeGuiTarget end)
 end
-if IsMobile and playerGui then
-    pcall(function() gui.Parent = playerGui end)
-end
 pcall(function() gui.Enabled = true end)
 local root = new("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromOffset(1745, 960) }, gui)
 
@@ -9097,20 +9094,26 @@ function U.applyWindowSettings()
 end
 R.cleanup[#R.cleanup + 1] = U.finishWindows
 
+local MENU
 function U.applyTransparency()
     local p = math.clamp((tonumber(U.get("guiT", 0)) or 0) / 100, 0, 0.95)
-    for _, w in ipairs(R.wins) do
-        if w.f.Parent then
-            local base = U.activeTheme == "og funhub" and 0.02
-                or U.compactTheme() and (w.mainBase or math.max(w.base, 0.18)) or w.base
-            base = math.max(base, w.minBase or 0)
-            w.f.BackgroundTransparency = base + (1 - base) * p
+    if type(R.wins) == "table" then
+        for _, w in ipairs(R.wins) do
+            local frame = type(w) == "table" and w.f or nil
+            if typeof(frame) == "Instance" and frame.Parent and frame:IsA("GuiObject") then
+                local base = U.activeTheme == "og funhub" and 0.02
+                    or U.compactTheme() and (w.mainBase or math.max(w.base or 0.18, 0.18)) or (w.base or 0.18)
+                base = math.max(base, w.minBase or 0)
+                frame.BackgroundTransparency = math.clamp(base + (1 - base) * p, 0, 1)
+            end
         end
     end
-    if MENU then
-        MENU.BackgroundTransparency = 0.5 + 0.5 * p
-        local stroke = MENU:FindFirstChildOfClass("UIStroke")
-        if stroke then stroke.Transparency = 0.3 + 0.7 * p end
+    if typeof(MENU) == "Instance" and MENU.Parent and MENU:IsA("GuiObject") then
+        MENU.BackgroundTransparency = math.clamp(0.5 + 0.5 * p, 0, 1)
+        local menuStroke = MENU:FindFirstChildOfClass("UIStroke")
+        if menuStroke and menuStroke.Parent == MENU then
+            menuStroke.Transparency = math.clamp(0.3 + 0.7 * p, 0, 1)
+        end
     end
 end
 
@@ -11446,7 +11449,7 @@ do
         local previous = ENV[key]
         if type(previous) == "table" and type(previous.Destroy) == "function" then pcall(previous.Destroy) end
     end
-    local sourceEnv = (getgenv and getgenv()) or shared or _G
+    local sourceEnv = __FHGetEnv()
     if type(sourceEnv.QuickGrabPlace_Stop) == "function" then pcall(sourceEnv.QuickGrabPlace_Stop) end
 
     local function startSource()
@@ -11456,7 +11459,7 @@ do
         -- Removes the local hold delay. Server-side timers can still apply.
         -- To stop and restore durations: getgenv().QuickGrabPlace_Stop()
 
-        local env = (getgenv and getgenv()) or shared or _G
+        local env = __FHGetEnv()
         if type(env.QuickGrabPlace_Stop) == "function" then
             pcall(env.QuickGrabPlace_Stop)
         end
@@ -14240,6 +14243,8 @@ do
     })
     vipRefreshSlotQuickButtons()
 
+    -- Keep late VIP controls in their own closure to stay below Luau local-register limits.
+    ;(function()
     -- Debounced inventory discovery: batch rapid ChildAdded events into one scan
     -- and only rebuild slot UI when a genuinely new tool/icon was discovered.
     local vipSlotInventoryConnections = {}
@@ -14484,7 +14489,9 @@ do
         pcall(function() vipActionLayer:Destroy() end)
         pcall(vipLauncherCleanup)
     end
+end)()
 end
+
 
 
 local PROFILE_FILE = "FUNHUB_Profiles.json"
@@ -14719,7 +14726,7 @@ function F.setStatsOpen(_) end
 function F.setPerformanceHud(_) end
 function F.layoutStats() end
 
-local MENU = new("ImageButton", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 16, 0.5, 0), Size = UDim2.fromOffset(44, 44),
+MENU = new("ImageButton", { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 16, 0.5, 0), Size = UDim2.fromOffset(44, 44),
     BackgroundColor3 = C.CARD, BackgroundTransparency = 0.5, BorderSizePixel = 0, Image = "", AutoButtonColor = false }, root)
 U.round(MENU, 0.5, true) U.stroke(MENU, 1.4)
 U.loadPos("menuBtn", MENU)
@@ -14806,7 +14813,13 @@ U.drag(ALLOW, ALLOW, "allow", function()
             end
         end
     end
-    if target and fireproximityprompt then fireproximityprompt(target) else U.notify("Allow / Disallow", "Your base's friend panel wasn't found") end
+    if target and type(fireproximityprompt) == "function" then
+        pcall(fireproximityprompt, target)
+    elseif target and type(firesignal) == "function" then
+        pcall(firesignal, target.Triggered, player)
+    else
+        U.notify("Allow / Disallow", "Your base's friend panel or a compatible prompt action wasn't found")
+    end
 end)
 
 local FLOORS = new("Frame", { Position = UDim2.fromOffset(865, 40), Size = UDim2.fromOffset(190, 42), BackgroundColor3 = C.CARD, BorderSizePixel = 0, Active = true }, root)
@@ -17391,96 +17404,76 @@ end)()
 
 
     end, function(err)
-        return tostring(err)
+        local message = tostring(err)
+        local ok, trace = pcall(function()
+            if type(debug) == "table" and type(debug.traceback) == "function" then
+                return debug.traceback(message, 2)
+            end
+        end)
+        return (ok and type(trace) == "string" and trace ~= "") and trace or message
     end)
 
     if not __FH_RUN_OK then
-        local __message = tostring(__FH_RUN_ERROR)
-        pcall(function() warn("[NoName Purple startup error] " .. __message) end)
+        local message = tostring(__FH_RUN_ERROR)
+        pcall(function() warn("[NoName Purple startup error] " .. message) end)
         pcall(function()
-            local __players = game:GetService("Players")
-            local __lp = __players.LocalPlayer
-            local __pg = __lp and (__lp:FindFirstChildOfClass("PlayerGui") or __lp:WaitForChild("PlayerGui", 5))
-            local __parent = __pg
-            if not __parent then
-                pcall(function() __parent = game:GetService("CoreGui") end)
-            end
-            if not __parent then return end
-            local __old = __parent:FindFirstChild("FUNHUB_Mobile_Startup_Error")
-            if __old then __old:Destroy() end
-
-            local __sg = Instance.new("ScreenGui")
-            __sg.Name = "FUNHUB_Mobile_Startup_Error"
-            __sg.ResetOnSpawn = false
-            __sg.IgnoreGuiInset = true
-            __sg.DisplayOrder = 32767
-            __sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-            __sg.Parent = __parent
-
-            local __panel = Instance.new("Frame")
-            __panel.Name = "ErrorPanel"
-            __panel.AnchorPoint = Vector2.new(0.5, 0.5)
-            __panel.Position = UDim2.fromScale(0.5, 0.5)
-            __panel.Size = UDim2.new(1, -24, 0, 290)
-            __panel.BackgroundColor3 = Color3.fromRGB(20, 13, 31)
-            __panel.BorderSizePixel = 0
-            __panel.Parent = __sg
-            local __corner = Instance.new("UICorner")
-            __corner.CornerRadius = UDim.new(0, 14)
-            __corner.Parent = __panel
-            local __stroke = Instance.new("UIStroke")
-            __stroke.Color = Color3.fromRGB(177, 105, 255)
-            __stroke.Thickness = 2
-            __stroke.Parent = __panel
-
-            local __title = Instance.new("TextLabel")
-            __title.BackgroundTransparency = 1
-            __title.Position = UDim2.fromOffset(12, 10)
-            __title.Size = UDim2.new(1, -54, 0, 28)
-            __title.Font = Enum.Font.GothamBold
-            __title.Text = "NO NAME PURPLE — STARTUP ERROR"
-            __title.TextColor3 = Color3.fromRGB(246, 239, 255)
-            __title.TextSize = 14
-            __title.TextXAlignment = Enum.TextXAlignment.Left
-            __title.Parent = __panel
-
-            local __close = Instance.new("TextButton")
-            __close.Position = UDim2.new(1, -38, 0, 8)
-            __close.Size = UDim2.fromOffset(28, 28)
-            __close.BackgroundColor3 = Color3.fromRGB(65, 35, 88)
-            __close.BorderSizePixel = 0
-            __close.Text = "X"
-            __close.TextColor3 = Color3.new(1, 1, 1)
-            __close.Font = Enum.Font.GothamBold
-            __close.TextSize = 13
-            __close.Parent = __panel
-            local __closeCorner = Instance.new("UICorner")
-            __closeCorner.CornerRadius = UDim.new(0, 8)
-            __closeCorner.Parent = __close
-            __close.Activated:Connect(function() __sg:Destroy() end)
-
-            local __body = Instance.new("TextLabel")
-            __body.BackgroundColor3 = Color3.fromRGB(11, 8, 18)
-            __body.BorderSizePixel = 0
-            __body.Position = UDim2.fromOffset(12, 48)
-            __body.Size = UDim2.new(1, -24, 1, -60)
-            __body.Font = Enum.Font.Code
-            __body.Text = "The script stopped while starting. Send this error text:\n\n" .. __message:sub(1, 2600)
-            __body.TextColor3 = Color3.fromRGB(235, 224, 249)
-            __body.TextSize = 11
-            __body.TextWrapped = true
-            __body.TextXAlignment = Enum.TextXAlignment.Left
-            __body.TextYAlignment = Enum.TextYAlignment.Top
-            __body.Parent = __panel
-            local __bodyCorner = Instance.new("UICorner")
-            __bodyCorner.CornerRadius = UDim.new(0, 9)
-            __bodyCorner.Parent = __body
-            local __padding = Instance.new("UIPadding")
-            __padding.PaddingLeft = UDim.new(0, 8)
-            __padding.PaddingRight = UDim.new(0, 8)
-            __padding.PaddingTop = UDim.new(0, 8)
-            __padding.PaddingBottom = UDim.new(0, 8)
-            __padding.Parent = __body
+            local Players = game:GetService("Players")
+            local lp = Players.LocalPlayer
+            local pg = lp and (lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5))
+            if not pg then return end
+            local old = pg:FindFirstChild("FUNHUB_Mobile_Startup_Error")
+            if old then old:Destroy() end
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "FUNHUB_Mobile_Startup_Error"
+            sg.ResetOnSpawn = false
+            sg.IgnoreGuiInset = true
+            sg.DisplayOrder = 32767
+            sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+            sg.Parent = pg
+            local panel = Instance.new("Frame")
+            panel.Name = "ErrorPanel"
+            panel.AnchorPoint = Vector2.new(0.5, 0.5)
+            panel.Position = UDim2.fromScale(0.5, 0.5)
+            panel.Size = UDim2.new(1, -24, 0, 300)
+            panel.BackgroundColor3 = Color3.fromRGB(20, 13, 31)
+            panel.BorderSizePixel = 0
+            panel.Parent = sg
+            local corner = Instance.new("UICorner")
+            corner.CornerRadius = UDim.new(0, 14)
+            corner.Parent = panel
+            local stroke = Instance.new("UIStroke")
+            stroke.Color = Color3.fromRGB(177, 105, 255)
+            stroke.Thickness = 2
+            stroke.Parent = panel
+            local title = Instance.new("TextLabel")
+            title.BackgroundTransparency = 1
+            title.Position = UDim2.fromOffset(12, 8)
+            title.Size = UDim2.new(1, -24, 0, 28)
+            title.Font = Enum.Font.GothamBold
+            title.Text = "NO NAME PURPLE — STARTUP ERROR"
+            title.TextColor3 = Color3.fromRGB(246, 239, 255)
+            title.TextSize = 13
+            title.TextXAlignment = Enum.TextXAlignment.Left
+            title.Parent = panel
+            local bodyLabel = Instance.new("TextLabel")
+            bodyLabel.BackgroundColor3 = Color3.fromRGB(11, 8, 18)
+            bodyLabel.BorderSizePixel = 0
+            bodyLabel.Position = UDim2.fromOffset(10, 42)
+            bodyLabel.Size = UDim2.new(1, -20, 1, -52)
+            bodyLabel.Font = Enum.Font.Code
+            bodyLabel.Text = message:sub(1, 2200)
+            bodyLabel.TextColor3 = Color3.fromRGB(235, 224, 249)
+            bodyLabel.TextSize = 10
+            bodyLabel.TextWrapped = true
+            bodyLabel.TextXAlignment = Enum.TextXAlignment.Left
+            bodyLabel.TextYAlignment = Enum.TextYAlignment.Top
+            bodyLabel.Parent = panel
+            local pad = Instance.new("UIPadding")
+            pad.PaddingLeft = UDim.new(0, 8)
+            pad.PaddingRight = UDim.new(0, 8)
+            pad.PaddingTop = UDim.new(0, 8)
+            pad.PaddingBottom = UDim.new(0, 8)
+            pad.Parent = bodyLabel
         end)
     end
 end)()
