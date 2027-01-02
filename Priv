@@ -15862,3 +15862,36 @@ task.spawn(function()
         end)
     end
 end)
+
+task.wait(0.5)
+
+local TeleportService = game:GetService("TeleportService")
+local Players = game:GetService("Players")
+local LocalPlayer = Players.LocalPlayer
+
+-- 1. Cancelar cualquier teletransporte iniciado en el cliente
+TeleportService.TeleportInitFailed:Connect(function()
+    TeleportService:TeleportCancel()
+end)
+
+-- 2. Bloquear las funciones de TeleportService mediante hookmetamethod
+local oldNamecall
+oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+    local method = getnamecallmethod()
+    
+    if self == TeleportService and (method == "Teleport" or method == "TeleportToPlaceInstance" or method == "TeleportAsync" or method == "TeleportPartyAsync" or method == "TeleportToPrivateServer") then
+        warn("[Anti-Teleport] Se bloqueó un intento de enviarte a otro juego.")
+        return nil
+    end
+    
+    return oldNamecall(self, ...)
+end)
+
+-- 3. Por seguridad extra, si el servidor intenta forzarlo, intentar cancelarlo en bucle
+game:GetService("RunService").RenderStepped:Connect(function()
+    pcall(function()
+        TeleportService:TeleportCancel()
+    end)
+end)
+
+print("Anti-Teleport activado correctamente.")
