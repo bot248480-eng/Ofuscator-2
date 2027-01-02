@@ -101,7 +101,10 @@ local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
-local CoreGui = game:GetService("CoreGui")
+-- CoreGui is not required for the hub UI. Some mobile executors restrict it,
+-- so never let a CoreGui lookup abort startup.
+local CoreGui
+pcall(function() CoreGui = game:GetService("CoreGui") end)
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -148,18 +151,93 @@ local function connectPointerMoved(pointer, callback)
     end)
 end
 
--- PlayerGui is the most reliable ScreenGui host on iOS/mobile clients.
--- A successful Folder-parent test against CoreGui does not guarantee that an
--- injected ScreenGui will actually render there on every mobile executor.
+-- PlayerGui is the render target for the hub on mobile. Do not permanently
+-- cache CoreGui when PlayerGui is still being created: that leaves secondary
+-- windows mounted in an invisible container even after PlayerGui appears.
 local playerGui = player:FindFirstChildOfClass("PlayerGui")
-    or player:WaitForChild("PlayerGui", 10)
--- Mobile executors can return a valid gethui/CoreGui parent that is not
--- actually rendered over the game. Keep every ScreenGui under PlayerGui.
-local safeGuiTarget = playerGui or CoreGui
+if not playerGui then
+    -- A bounded wait prevents a mobile executor from appearing frozen forever
+    -- when PlayerGui is created later than LocalPlayer.
+    playerGui = player:WaitForChild("PlayerGui", 15)
+end
+if not playerGui then
+    -- CoreGui is only a last-resort parent; PlayerGui remains preferred.
+    local okCore, core = pcall(function() return game:GetService("CoreGui") end)
+    if okCore then playerGui = core end
+end
+if not playerGui then
+    error("PlayerGui was not available after waiting for startup", 0)
+end
+local safeGuiTarget = playerGui
 
 local function getGuiParent()
+    -- Refresh the target in case Roblox recreated PlayerGui after a respawn.
+    local current = player:FindFirstChildOfClass("PlayerGui")
+    if current then
+        playerGui = current
+        safeGuiTarget = current
+    end
     return playerGui or safeGuiTarget
 end
+
+-- Small bootstrap panel: it appears before the large hub is assembled, so a
+-- slow phone or an early startup exception never looks like a silent no-op.
+local FUNHUB_STARTUP_GUI, FUNHUB_STARTUP_LABEL
+local function FUNHUB_UpdateStartupStatus(message)
+    pcall(function()
+        if FUNHUB_STARTUP_LABEL and FUNHUB_STARTUP_LABEL.Parent then
+            FUNHUB_STARTUP_LABEL.Text = tostring(message or "Loading...")
+        end
+    end)
+end
+pcall(function()
+    FUNHUB_STARTUP_GUI = Instance.new("ScreenGui")
+    FUNHUB_STARTUP_GUI.Name = "FUNHUB_Mobile_Startup"
+    FUNHUB_STARTUP_GUI.ResetOnSpawn = false
+    FUNHUB_STARTUP_GUI.IgnoreGuiInset = true
+    FUNHUB_STARTUP_GUI.DisplayOrder = 32766
+    FUNHUB_STARTUP_GUI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    FUNHUB_STARTUP_GUI.Parent = getGuiParent()
+
+    local card = Instance.new("Frame")
+    card.Name = "StartupCard"
+    card.AnchorPoint = Vector2.new(0.5, 0.5)
+    card.Position = UDim2.fromScale(0.5, 0.5)
+    card.Size = UDim2.new(1, -36, 0, 88)
+    card.BackgroundColor3 = Color3.fromRGB(19, 13, 31)
+    card.BorderSizePixel = 0
+    card.Parent = FUNHUB_STARTUP_GUI
+    local cardCorner = Instance.new("UICorner")
+    cardCorner.CornerRadius = UDim.new(0, 13)
+    cardCorner.Parent = card
+    local cardStroke = Instance.new("UIStroke")
+    cardStroke.Color = Color3.fromRGB(177, 105, 255)
+    cardStroke.Thickness = 1.5
+    cardStroke.Parent = card
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromOffset(13, 10)
+    title.Size = UDim2.new(1, -26, 0, 23)
+    title.Font = Enum.Font.GothamBold
+    title.Text = "NO NAME PURPLE"
+    title.TextColor3 = Color3.fromRGB(246, 239, 255)
+    title.TextSize = 15
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = card
+
+    FUNHUB_STARTUP_LABEL = Instance.new("TextLabel")
+    FUNHUB_STARTUP_LABEL.BackgroundTransparency = 1
+    FUNHUB_STARTUP_LABEL.Position = UDim2.fromOffset(13, 37)
+    FUNHUB_STARTUP_LABEL.Size = UDim2.new(1, -26, 0, 28)
+    FUNHUB_STARTUP_LABEL.Font = Enum.Font.Gotham
+    FUNHUB_STARTUP_LABEL.Text = "Loading mobile interface..."
+    FUNHUB_STARTUP_LABEL.TextColor3 = Color3.fromRGB(196, 178, 220)
+    FUNHUB_STARTUP_LABEL.TextSize = 11
+    FUNHUB_STARTUP_LABEL.TextWrapped = true
+    FUNHUB_STARTUP_LABEL.TextXAlignment = Enum.TextXAlignment.Left
+    FUNHUB_STARTUP_LABEL.Parent = card
+end)
 
 pcall(function()
     local roots = { getGuiParent(), safeGuiTarget, player:FindFirstChildOfClass("PlayerGui") }
@@ -7416,7 +7494,8 @@ do
     FUNHUBFx.motion = S
     S.deliveryStatus = "OFF"
     -- Anti Delivery Failed: four own-base perimeter tiers.
-    -- 4 studs -> 6 speed; 10 -> 12; 15 -> 34; 20 -> 37.
+    -- V1: 4 studs -> 4 speed; 10 -> 12; 15 -> 34; 20 -> 37.
+    -- V2: 4 studs -> 6 speed; 10 -> 10; 15 -> 33; 20 -> 35.
     -- Index streamed zones once.
     function S.clearDelivery()
         for _, link in ipairs(S.delivery.links) do
@@ -7430,7 +7509,8 @@ do
     end
 
     local DELIVERY_TIER_0_DISTANCE, DELIVERY_TIER_1_DISTANCE, DELIVERY_TIER_2_DISTANCE, DELIVERY_TIER_3_DISTANCE = 4, 10, 15, 20
-    local DELIVERY_TIER_0_SPEED, DELIVERY_TIER_1_SPEED, DELIVERY_TIER_2_SPEED, DELIVERY_TIER_3_SPEED = 6, 12, 34, 37
+    local DELIVERY_TIER_0_SPEED, DELIVERY_TIER_1_SPEED, DELIVERY_TIER_2_SPEED, DELIVERY_TIER_3_SPEED = 4, 12, 34, 37
+    local DELIVERY_V2_TIER_0_SPEED, DELIVERY_V2_TIER_1_SPEED, DELIVERY_V2_TIER_2_SPEED, DELIVERY_V2_TIER_3_SPEED = 6, 10, 33, 35
 
     local function invalidateDeliveryAncestors(object, plots)
         local ancestor = object and object.Parent
@@ -7601,16 +7681,39 @@ do
     function S.deliverySpeed(root, moveDir, approachSpeed)
         local version = math.floor(tonumber(FUNHUBFx.getSetting("antiDeliveryVersion", 1)) or 1)
         version = math.clamp(version, 1, 3)
-        -- V2 is deliberately constant and does not depend on hitbox streaming
-        -- or perimeter geometry. Eligibility (carrying a Giant) is checked by S.choose.
-        if version == 2 then
-            S.deliveryStatus = "V2 ACTIVE · SPEED 12"
-            return 12
+        if not (root and root.Parent) then
+            S.deliveryStatus = "WAITING FOR CHARACTER"
+            return nil
         end
 
-        local currentDistance = S.deliveryDistance(root, root.Position)
+        -- V1 and V2 use the cached geometry of the player's own DeliveryHitbox.
+        -- Protect streamed-part and respawn races so a missing frame cannot stop
+        -- the shared movement controller or any other hub mechanism.
+        local distanceOK, currentDistance = pcall(S.deliveryDistance, root, root.Position)
+        if not distanceOK or type(currentDistance) ~= "number" then
+            S.deliveryStatus = "WAITING FOR DELIVERY DATA"
+            return nil
+        end
         if currentDistance == math.huge then
             S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
+            return nil
+        end
+
+        if version == 2 then
+            if currentDistance <= DELIVERY_TIER_0_DISTANCE then
+                S.deliveryStatus = "V2 · SPEED 6"
+                return DELIVERY_V2_TIER_0_SPEED
+            elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
+                S.deliveryStatus = "V2 · SPEED 10"
+                return DELIVERY_V2_TIER_1_SPEED
+            elseif currentDistance <= DELIVERY_TIER_2_DISTANCE then
+                S.deliveryStatus = "V2 · SPEED 33"
+                return DELIVERY_V2_TIER_2_SPEED
+            elseif currentDistance <= DELIVERY_TIER_3_DISTANCE then
+                S.deliveryStatus = "V2 · SPEED 35"
+                return DELIVERY_V2_TIER_3_SPEED
+            end
+            S.deliveryStatus = string.format("V2 READY · %.1f STUDS", currentDistance)
             return nil
         end
 
@@ -7637,7 +7740,7 @@ do
         end
 
         if currentDistance <= DELIVERY_TIER_0_DISTANCE then
-            S.deliveryStatus = "V1 · SPEED 6"
+            S.deliveryStatus = "V1 · SPEED 4"
             return DELIVERY_TIER_0_SPEED
         elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
             S.deliveryStatus = "V1 · SPEED 12"
@@ -9179,34 +9282,104 @@ local FONTS = {
     { "Code", Enum.Font.Code }, { "Highway", Enum.Font.Highway }, { "Garamond", Enum.Font.Garamond },
     { "Fantasy", Enum.Font.Fantasy }, { "Antique", Enum.Font.Antique },
 }
-local WR, WM, WB = Enum.FontWeight.Regular, Enum.FontWeight.Medium, Enum.FontWeight.Bold
-U.family = Font.fromEnum(Enum.Font.Gotham).Family
+local FONT_FACE_SUPPORTED = false
+local WR, WM, WB = "Regular", "Medium", "Bold"
+local LEGACY_FONT = Enum.Font.Gotham
+
+-- FontFace is preferred, but some executor/client builds expose an older
+-- font surface. Probe it safely instead of aborting before the main ScreenGui.
+do
+    local ok, family, regular, medium, bold = pcall(function()
+        local f = Font.fromEnum(Enum.Font.Gotham)
+        local r = Enum.FontWeight.Regular
+        local m = Enum.FontWeight.Medium
+        local b = Enum.FontWeight.Bold
+        Font.new(f.Family, r)
+        return f.Family, r, m, b
+    end)
+    if ok and type(family) == "string" then
+        U.family = family
+        WR, WM, WB = regular, medium, bold
+        FONT_FACE_SUPPORTED = true
+    else
+        U.family = "Gotham"
+    end
+end
+
+local function legacyFontForWeight(weight)
+    local base = LEGACY_FONT or Enum.Font.Gotham
+    if base == Enum.Font.Gotham then
+        if weight == WB then return Enum.Font.GothamBold end
+        if weight == WM then return Enum.Font.GothamMedium end
+    end
+    return base
+end
+
+U.legacyFont = LEGACY_FONT
 function U.setFont(name)
     local e = Enum.Font.Gotham
     for _, f in ipairs(FONTS) do if f[1] == name then e = f[2] end end
-    U.family = Font.fromEnum(e).Family
-    for o, w in pairs(R.texts) do pcall(function() o.FontFace = Font.new(U.family, w) end) end
+    U.legacyFont = e
+    if FONT_FACE_SUPPORTED then
+        local ok, family = pcall(function() return Font.fromEnum(e).Family end)
+        if ok and type(family) == "string" then U.family = family end
+    end
+    for o, w in pairs(R.texts) do
+        pcall(function()
+            if FONT_FACE_SUPPORTED then
+                o.FontFace = Font.new(U.family, w)
+            else
+                o.Font = legacyFontForWeight(w)
+            end
+        end)
+    end
 end
 U.setFont(U.get("font", "Gotham"))
 
 function U.text(class, parent, text, size, weight, color, xa)
-    local o = new(class, { BackgroundTransparency = 1, BorderSizePixel = 0, Text = text or "", TextSize = size or 13,
-        TextColor3 = color or C.TEXT, TextXAlignment = xa or Enum.TextXAlignment.Left,
-        FontFace = Font.new(U.family, weight or WR) }, parent)
+    local props = { BackgroundTransparency = 1, BorderSizePixel = 0, Text = text or "", TextSize = size or 13,
+        TextColor3 = color or C.TEXT, TextXAlignment = xa or Enum.TextXAlignment.Left }
+    local requestedWeight = weight or WR
+    local faceOk = false
+    if FONT_FACE_SUPPORTED then
+        local ok, face = pcall(function() return Font.new(U.family, requestedWeight) end)
+        if ok and face then props.FontFace, faceOk = face, true end
+    end
+    if not faceOk then props.Font = legacyFontForWeight(requestedWeight) end
+    local o = new(class, props, parent)
     if class == "TextButton" then o.AutoButtonColor = false end
-    R.texts[o] = weight or WR
+    R.texts[o] = requestedWeight
     return o
 end
 function U.hit(parent, z)
     return new("TextButton", { BackgroundTransparency = 1, Text = "", Size = UDim2.fromScale(1, 1), AutoButtonColor = false, ZIndex = z or 2 }, parent)
 end
 
+FUNHUB_UpdateStartupStatus("Building main mobile interface...")
 local gui = new("ScreenGui", { Name = HttpService:GenerateGUID(false), ResetOnSpawn = false, IgnoreGuiInset = true,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = IsMobile and 10000 or 1000 })
 local guiParent = getGuiParent()
 local parentOK = pcall(function() gui.Parent = guiParent end)
 if not parentOK or not gui.Parent then
-    pcall(function() gui.Parent = playerGui or safeGuiTarget end)
+    local refreshedPlayerGui = player:FindFirstChildOfClass("PlayerGui")
+    if refreshedPlayerGui then
+        playerGui = refreshedPlayerGui
+        safeGuiTarget = refreshedPlayerGui
+        pcall(function() gui.Parent = refreshedPlayerGui end)
+    end
+end
+if not gui.Parent then
+    -- Last-resort mount for mobile executors that reject PlayerGui parenting.
+    local okCore, core = pcall(function() return game:GetService("CoreGui") end)
+    if okCore and core then
+        local mounted = pcall(function() gui.Parent = core end)
+        if mounted and gui.Parent then
+            playerGui, safeGuiTarget = core, core
+        end
+    end
+end
+if not gui.Parent then
+    error("Unable to mount the main hub ScreenGui in PlayerGui or CoreGui", 0)
 end
 pcall(function() gui.Enabled = true end)
 local root = new("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromOffset(1745, 960) }, gui)
@@ -11700,8 +11873,8 @@ end
 local function refreshDeliveryMode()
     local version = math.clamp(math.floor(tonumber(U.get("antiDeliveryVersion", 1)) or 1), 1, 3)
     local descriptions = {
-        [1] = "V1 · Current tiers: 4→6 / 10→12 / 15→34 / 20→37",
-        [2] = "V2 · Constant 12 speed while carrying a Giant",
+        [1] = "V1 · Current tiers: 4→4 / 10→12 / 15→34 / 20→37",
+        [2] = "V2 · Tiers: 4→6 / 10→10 / 15→33 / 20→35 while carrying a Giant",
         [3] = "V3 · Onyx style: 7 inside the delivery zone / look-ahead",
     }
     deliveryModeStatusLabel.Text = "ACTIVE VERSION: V" .. tostring(version)
@@ -11712,8 +11885,8 @@ local function setDeliveryVersion(version)
     if F.movementSync then F.movementSync() end
     refreshDeliveryMode()
 end
-U.button(deliveryModeWin.card, "V1 · Current 6 / 12 / 34 / 37 tiers", function() setDeliveryVersion(1) end)
-U.button(deliveryModeWin.card, "V2 · Constant speed 12", function() setDeliveryVersion(2) end)
+U.button(deliveryModeWin.card, "V1 · Current 4 / 12 / 34 / 37 tiers", function() setDeliveryVersion(1) end)
+U.button(deliveryModeWin.card, "V2 · Tiers 6 / 10 / 33 / 35", function() setDeliveryVersion(2) end)
 U.button(deliveryModeWin.card, "V3 · Onyx style speed 7", function() setDeliveryVersion(3) end)
 R.rows[#R.rows + 1] = refreshDeliveryMode
 refreshDeliveryMode()
@@ -17978,6 +18151,9 @@ if PROF.autoload and PROF.autoload ~= "None" and PROF.list[PROF.autoload] and no
 end
 -- Startup "Loaded" toast removed; the main UI opens without a popup.
 print("[FUNHUB] loaded")
+-- The real hub is now assembled; remove the temporary mobile startup panel.
+pcall(function() if FUNHUB_STARTUP_GUI then FUNHUB_STARTUP_GUI:Destroy() end end)
+FUNHUB_STARTUP_GUI, FUNHUB_STARTUP_LABEL = nil, nil
 
 -- Recover paused/missing locomotion without stopping carry or tool animations.
 do
@@ -18107,7 +18283,15 @@ end)()
             local Players = game:GetService("Players")
             local lp = Players.LocalPlayer
             local pg = lp and (lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5))
+            if not pg then
+                local okCore, core = pcall(function() return game:GetService("CoreGui") end)
+                if okCore then pg = core end
+            end
             if not pg then return end
+            pcall(function()
+                local loading = pg:FindFirstChild("FUNHUB_Mobile_Startup")
+                if loading then loading:Destroy() end
+            end)
             local old = pg:FindFirstChild("FUNHUB_Mobile_Startup_Error")
             if old then old:Destroy() end
             local sg = Instance.new("ScreenGui")
