@@ -101,8 +101,8 @@ local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
--- CoreGui is optional on mobile executors. Never let a restricted CoreGui
--- service request abort the entire script before PlayerGui is available.
+-- CoreGui is not required for the hub UI. Some mobile executors restrict it,
+-- so never let a CoreGui lookup abort startup.
 local CoreGui
 pcall(function() CoreGui = game:GetService("CoreGui") end)
 local UserInputService = game:GetService("UserInputService")
@@ -111,13 +111,9 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LocalPlayer = Players.LocalPlayer
 if not LocalPlayer then
-    local playerWaitStarted = os.clock()
-    repeat
-        task.wait(0.1)
-        LocalPlayer = Players.LocalPlayer
-    until LocalPlayer or os.clock() - playerWaitStarted >= 20
+    repeat task.wait() until Players.LocalPlayer
+    LocalPlayer = Players.LocalPlayer
 end
-if not LocalPlayer then error("LocalPlayer was not available after waiting for the mobile client to initialize", 0) end
 local player = LocalPlayer
 
 -- Some mobile executors report TouchEnabled late or inconsistently. Use the
@@ -155,26 +151,21 @@ local function connectPointerMoved(pointer, callback)
     end)
 end
 
--- PlayerGui is the most reliable ScreenGui host on iOS/mobile clients.
--- A successful Folder-parent test against CoreGui does not guarantee that an
--- injected ScreenGui will actually render there on every mobile executor.
+-- PlayerGui is the render target for the hub on mobile. Do not permanently
+-- cache CoreGui when PlayerGui is still being created: that leaves secondary
+-- windows mounted in an invisible container even after PlayerGui appears.
 local playerGui = player:FindFirstChildOfClass("PlayerGui")
 if not playerGui then
-    local ok, found = pcall(function()
-        return player:WaitForChild("PlayerGui", 30)
-    end)
-    if ok then playerGui = found end
+    playerGui = player:WaitForChild("PlayerGui")
 end
--- Mobile executors can return a valid CoreGui handle that is not rendered.
--- Prefer PlayerGui, and only use CoreGui as a last-resort compatibility path.
-local safeGuiTarget = playerGui or CoreGui
-if not safeGuiTarget then
-    error("Neither PlayerGui nor CoreGui is available; the mobile UI cannot be mounted", 0)
-end
+local safeGuiTarget = playerGui
 
 local function getGuiParent()
-    if not playerGui then
-        playerGui = player:FindFirstChildOfClass("PlayerGui")
+    -- Refresh the target in case Roblox recreated PlayerGui after a respawn.
+    local current = player:FindFirstChildOfClass("PlayerGui")
+    if current then
+        playerGui = current
+        safeGuiTarget = current
     end
     return playerGui or safeGuiTarget
 end
@@ -7433,7 +7424,7 @@ do
     local lastMoveDir = Vector3.zero
     FUNHUBFx.motion = S
     S.deliveryStatus = "OFF"
-    -- Anti Delivery Failed: own-base perimeter tiers.
+    -- Anti Delivery Failed: four own-base perimeter tiers.
     -- V1: 4 studs -> 4 speed; 10 -> 12; 15 -> 34; 20 -> 37.
     -- V2: 4 studs -> 6 speed; 10 -> 10; 15 -> 33; 20 -> 35.
     -- Index streamed zones once.
@@ -7621,26 +7612,26 @@ do
     function S.deliverySpeed(root, moveDir, approachSpeed)
         local version = math.floor(tonumber(FUNHUBFx.getSetting("antiDeliveryVersion", 1)) or 1)
         version = math.clamp(version, 1, 3)
-        -- Mobile respawns can replace HumanoidRootPart between Heartbeat steps.
-        -- Validate it before reading Position so one stale frame cannot break movement.
         if not (root and root.Parent) then
             S.deliveryStatus = "WAITING FOR CHARACTER"
             return nil
         end
 
+        -- V1 and V2 use the cached geometry of the player's own DeliveryHitbox.
+        -- Protect streamed-part and respawn races so a missing frame cannot stop
+        -- the shared movement controller or any other hub mechanism.
+        local distanceOK, currentDistance = pcall(S.deliveryDistance, root, root.Position)
+        if not distanceOK or type(currentDistance) ~= "number" then
+            S.deliveryStatus = "WAITING FOR DELIVERY DATA"
+            return nil
+        end
+        if currentDistance == math.huge then
+            S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
+            return nil
+        end
+
         if version == 2 then
-            -- Guard streamed hitbox / respawn races on touch clients.
-            local distanceOK, currentDistance = pcall(function()
-                return S.deliveryDistance(root, root.Position)
-            end)
-            if not distanceOK or type(currentDistance) ~= "number" then
-                S.deliveryStatus = "WAITING FOR DELIVERY DATA"
-                return nil
-            end
-            if currentDistance == math.huge then
-                S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
-                return nil
-            elseif currentDistance <= DELIVERY_TIER_0_DISTANCE then
+            if currentDistance <= DELIVERY_TIER_0_DISTANCE then
                 S.deliveryStatus = "V2 · SPEED 6"
                 return DELIVERY_V2_TIER_0_SPEED
             elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
@@ -7654,12 +7645,6 @@ do
                 return DELIVERY_V2_TIER_3_SPEED
             end
             S.deliveryStatus = string.format("V2 READY · %.1f STUDS", currentDistance)
-            return nil
-        end
-
-        local currentDistance = S.deliveryDistance(root, root.Position)
-        if currentDistance == math.huge then
-            S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
             return nil
         end
 
@@ -9258,14 +9243,12 @@ if not parentOK or not gui.Parent then
     local refreshedPlayerGui = player:FindFirstChildOfClass("PlayerGui")
     if refreshedPlayerGui then
         playerGui = refreshedPlayerGui
+        safeGuiTarget = refreshedPlayerGui
         pcall(function() gui.Parent = refreshedPlayerGui end)
-    end
-    if not gui.Parent and CoreGui then
-        pcall(function() gui.Parent = CoreGui end)
     end
 end
 if not gui.Parent then
-    error("Unable to parent the main ScreenGui to PlayerGui/CoreGui", 0)
+    error("Unable to mount the main hub ScreenGui in PlayerGui", 0)
 end
 pcall(function() gui.Enabled = true end)
 local root = new("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromOffset(1745, 960) }, gui)
