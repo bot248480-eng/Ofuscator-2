@@ -14627,6 +14627,9 @@ do
     end)
 
     -- ── Slot menu with the supplied item images and one-click use ─
+    -- Isolate VIP slot UI/state in its own function frame to avoid exhausting
+    -- the parent startup chunk's 200 Luau local-register limit.
+    ;(function()
     local VIP_SLOT_DATA = {
         { id = "B", name = "Blackhole", icon = "rbxthumb://type=Asset&id=108266389095501&w=150&h=150", search = { "blackhole", "black hole" }, cooldown = 20 },
         { id = "T", name = "Trap", icon = "rbxthumb://type=Asset&id=82277803002679&w=150&h=150", search = { "batman", "trap" }, cooldown = 0 },
@@ -15662,6 +15665,7 @@ do
         pcall(vipLauncherCleanup)
     end
 end)()
+    end)() -- End isolated VIP slot subsystem.
 end
 
 
