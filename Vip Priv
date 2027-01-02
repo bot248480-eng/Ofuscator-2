@@ -7603,11 +7603,22 @@ do
     function S.deliverySpeed(root, moveDir, approachSpeed)
         local version = math.floor(tonumber(FUNHUBFx.getSetting("antiDeliveryVersion", 1)) or 1)
         version = math.clamp(version, 1, 3)
-        local currentDistance = S.deliveryDistance(root, root.Position)
+        -- Mobile respawns can replace HumanoidRootPart between Heartbeat steps.
+        -- Validate it before reading Position so one stale frame cannot break movement.
+        if not (root and root.Parent) then
+            S.deliveryStatus = "WAITING FOR CHARACTER"
+            return nil
+        end
 
-        -- V2 uses its own distance tiers while carrying a Giant, just like V1,
-        -- but keeps its separately configured speed values. Eligibility is checked by S.choose.
         if version == 2 then
+            -- Guard streamed hitbox / respawn races on touch clients.
+            local distanceOK, currentDistance = pcall(function()
+                return S.deliveryDistance(root, root.Position)
+            end)
+            if not distanceOK or type(currentDistance) ~= "number" then
+                S.deliveryStatus = "WAITING FOR DELIVERY DATA"
+                return nil
+            end
             if currentDistance == math.huge then
                 S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
                 return nil
@@ -7628,6 +7639,7 @@ do
             return nil
         end
 
+        local currentDistance = S.deliveryDistance(root, root.Position)
         if currentDistance == math.huge then
             S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
             return nil
