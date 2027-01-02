@@ -264,6 +264,7 @@ local HubConfig = {
     stealKeybind = "None",
     potionEnabled = true,
     giantPotionEnabled = true,
+    carrySpeedEnabled = true,
     griefShieldEnabled = true,
     autoTPOnAllowEnabled = false,
     kickAfterStealEnabled = false,
@@ -474,7 +475,7 @@ end
 local function isStealBoostLive()
     for _, object in ipairs({ player, player.Character }) do
         if object then
-            for _, name in ipairs({ "Stealing", "steal", "stolen", "isStealing", "IsSteal", "issteal", "Steal", "Carrying", "IsCarrying" }) do
+            for _, name in ipairs({ "Stealing", "IsStealing", "steal", "stolen", "isSteal", "IsSteal", "issteal", "Steal", "Carrying", "IsCarrying", "CarryingBrainrot", "IsCarryingBrainrot" }) do
                 local value = object:GetAttribute(name)
                 if value == true then return true end
                 if type(value) == "number" and value ~= 0 then return true end
@@ -3414,7 +3415,16 @@ do
                 -- Preserve joystick intent while damping sudden hit velocity.
                 local md = hum.MoveDirection
                 local current = rp.AssemblyLinearVelocity
-                local moveSpeed = math.clamp(tonumber(hum.WalkSpeed) or 16, 0, 32)
+                local moveSpeed = math.clamp(tonumber(hum.WalkSpeed) or 16, 0, 200)
+                local motion = FUNHUBFx.motion
+                if motion and motion.potionProfileSpeed
+                    and (motion.mode == "PotionNormal" or motion.mode == "PotionCarry" or motion.mode == "PotionCloak") then
+                    moveSpeed = math.clamp(tonumber(motion.potionProfileSpeed) or moveSpeed, 0, 200)
+                    if type(motion.moveDirection) == "function" then
+                        local ok, direction = pcall(motion.moveDirection, hum)
+                        if ok and typeof(direction) == "Vector3" and direction.Magnitude > 0.05 then md = direction end
+                    end
+                end
                 local flat = md.Magnitude > 0.05 and md.Unit * moveSpeed or Vector3.zero
                 local vertical = math.clamp(current.Y, -24, 12)
                 rp.AssemblyLinearVelocity = Vector3.new(flat.X, vertical, flat.Z)
@@ -3648,7 +3658,13 @@ do
             if os.clock() < guardUntil and anchor and not busy and not off() then
                 hum.PlatformStand = false
                 local flat = Vector3.new(v.X, 0, v.Z)
-                if flat.Magnitude > hum.WalkSpeed + 4 then flat = flat.Unit * hum.WalkSpeed end
+                local movementCap = tonumber(hum.WalkSpeed) or 16
+                if motion and motion.potionProfileSpeed
+                    and (motion.mode == "PotionNormal" or motion.mode == "PotionCarry" or motion.mode == "PotionCloak") then
+                    movementCap = tonumber(motion.potionProfileSpeed) or movementCap
+                end
+                movementCap = math.clamp(movementCap, 0, 200)
+                if flat.Magnitude > movementCap + 4 then flat = flat.Unit * movementCap end
                 hrp.AssemblyLinearVelocity = Vector3.new(flat.X, math.min(v.Y, 0), flat.Z)
                 hrp.AssemblyAngularVelocity = Vector3.zero
                 local p = hrp.Position
@@ -3770,6 +3786,7 @@ do
     local sampleCharacter, sampleRoot = nil, nil
     local sampleVelocity = Vector3.zero
     local sampleAngularVelocity = Vector3.zero
+    local sampleWalkSpeed = nil
     local connection = nil
     -- PostSimulation is not exposed consistently by older mobile runtimes.
     -- Probe it under pcall so a missing signal cannot abort the entire hub.
@@ -3789,8 +3806,12 @@ do
             return true
         end
         local motion = FUNHUBFx.motion
-        -- The tiered Delivery LinearVelocity must remain the sole movement owner.
-        if motion and motion.mode == "Delivery" then return true end
+        -- The shared movement owner intentionally writes AssemblyLinearVelocity
+        -- for these modes. Do not let Anti Knockback mistake the selected Potion
+        -- speed (or the Delivery tier change) for an incoming hit impulse.
+        if motion and (motion.mode == "Delivery" or motion.mode == "PotionNormal"
+            or motion.mode == "PotionCarry" or motion.mode == "PotionCloak"
+            or motion.mode == "Carpet") then return true end
         -- On desktop retain the original conservative exclusions. On mobile,
         -- still protect normal carrying from hit impulses unless Delivery is active.
         if not IsMobile and (LP:GetAttribute("Stealing") == true or isStealBoostLive()) then
@@ -3806,6 +3827,8 @@ do
 
     local function forgetSample(char, root)
         sampleCharacter, sampleRoot = char, root
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        sampleWalkSpeed = hum and hum.WalkSpeed or nil
         sampleVelocity = root and root.AssemblyLinearVelocity or Vector3.zero
         sampleAngularVelocity = root and root.AssemblyAngularVelocity or Vector3.zero
     end
@@ -3843,12 +3866,30 @@ do
             local angular = root.AssemblyAngularVelocity
             if movementOwnsPhysics(currentChar) or root.Anchored then
                 sampleVelocity, sampleAngularVelocity = current, angular
+                sampleWalkSpeed = hum.WalkSpeed
+                return
+            end
+            -- Changing a speed slider is intentional acceleration, not knockback.
+            if sampleWalkSpeed == nil or math.abs(hum.WalkSpeed - sampleWalkSpeed) > 1 then
+                sampleVelocity, sampleAngularVelocity = current, angular
+                sampleWalkSpeed = hum.WalkSpeed
                 return
             end
             local delta = current - sampleVelocity
             local currentFlat = Vector3.new(current.X, 0, current.Z)
             local deltaFlat = Vector3.new(delta.X, 0, delta.Z)
-            local horizontalHit = deltaFlat.Magnitude >= HORIZONTAL_DELTA_MIN
+            local moveDir = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
+            local motion = FUNHUBFx.motion
+            if motion and motion.potionProfileSpeed and type(motion.moveDirection) == "function" then
+                local ok, intended = pcall(motion.moveDirection, hum)
+                if ok and typeof(intended) == "Vector3" and intended.Magnitude > 0.05 then
+                    moveDir = Vector3.new(intended.X, 0, intended.Z)
+                end
+            end
+            local alignedWithInput = moveDir.Magnitude > 0.05 and currentFlat.Magnitude > 2
+                and moveDir.Unit:Dot(currentFlat.Unit) >= 0.78
+            local horizontalHit = not alignedWithInput
+                and deltaFlat.Magnitude >= HORIZONTAL_DELTA_MIN
                 and currentFlat.Magnitude >= HORIZONTAL_SPEED_MIN
                 and deltaFlat.Unit:Dot(currentFlat.Unit) >= 0.25
             local state = hum:GetState()
@@ -7310,14 +7351,16 @@ end)()
 
 -- The base timer below owns Auto Leave, including the legacy toggle.
 
--- DatShawn potion LinearVelocity and SABCOM carpet velocity from the supplied source.
+-- DatShawn speed profiles use the native Humanoid controller; SABCOM carpet keeps its flight path.
 -- Each mode has one owner; native vertical flight/jump/fall velocity stays untouched.
 do
     if type(FUNHUB_ENV.__FHMovementCleanup) == "function" then pcall(FUNHUB_ENV.__FHMovementCleanup) end
     local S = { mode = "Off", links = {}, stopped = false,
-        delivery = { plots = nil, objects = {}, links = {} } }
+        potionProfileSpeed = nil, potionProfileMode = nil,
+        delivery = { plots = nil, objects = {}, links = {}, owner = nil, ownerCheckedAt = 0 } }
     local lastMoveDir = Vector3.zero
     FUNHUBFx.motion = S
+    S.deliveryStatus = "OFF"
     -- Anti Delivery Failed: four own-base perimeter tiers.
     -- 4 studs -> 6 speed; 10 -> 12; 15 -> 34; 20 -> 37.
     -- Index streamed zones once.
@@ -7328,6 +7371,8 @@ do
         table.clear(S.delivery.links)
         table.clear(S.delivery.objects)
         S.delivery.plots = nil
+        S.delivery.owner = nil
+        S.delivery.ownerCheckedAt = 0
     end
 
     local DELIVERY_TIER_0_DISTANCE, DELIVERY_TIER_1_DISTANCE, DELIVERY_TIER_2_DISTANCE, DELIVERY_TIER_3_DISTANCE = 4, 10, 15, 20
@@ -7337,7 +7382,7 @@ do
         local ancestor = object and object.Parent
         while ancestor and ancestor ~= plots do
             local entry = S.delivery.objects[ancestor]
-            if entry then entry.part = nil end
+            if entry then entry.part, entry.parts = nil, nil end
             ancestor = ancestor.Parent
         end
     end
@@ -7368,51 +7413,189 @@ do
         end
     end
 
-    local function deliveryGeometry(object, entry)
-        if object:IsA("BasePart") then return object.CFrame, object.Size end
-        local part = entry.part
-        if not part or not part.Parent or not part:IsDescendantOf(object) then
-            part = object:FindFirstChildWhichIsA("BasePart", true)
-            entry.part = part
-        end
-        if not part then return nil end
-        if object:IsA("Model") then
-            local ok, cf, size = pcall(function() return object:GetBoundingBox() end)
-            if ok and cf and size then return cf, size end
-        end
-        return part.CFrame, part.Size
+    local function deliveryOwnerNameMatches(text)
+        text = tostring(text or ""):gsub("<[^>]*>", ""):match("^%s*(.-)%s*$") or ""
+        text = text:gsub("'[sS]%s+[Bb][Aa][Ss][Ee]$", ""):gsub("’[sS]%s+[Bb][Aa][Ss][Ee]$", "")
+            :match("^%s*(.-)%s*$") or ""
+        local lower = text:lower()
+        return lower == tostring(player.Name):lower() or lower == tostring(player.DisplayName):lower()
     end
 
-    function S.deliverySpeed(root)
-        local plots = S.delivery.plots
-        if not (root and root.Parent and plots and plots.Parent) then return nil end
-        local owner = findMyBase()
-        if not owner or not owner.Parent or not owner:IsDescendantOf(plots) then return nil end
+    local function resolveDeliveryOwner(plots)
+        local now = os.clock()
+        local cached = S.delivery.owner
+        if cached and cached.Parent and cached:IsDescendantOf(plots) and now - S.delivery.ownerCheckedAt < 0.75 then
+            return cached
+        end
 
-        local nearestOutside = math.huge
-        for object, entry in pairs(S.delivery.objects) do
-            if not object.Parent or not object:IsDescendantOf(plots) or object.Name ~= "DeliveryHitbox" then
-                S.delivery.objects[object] = nil
-            elseif object:IsDescendantOf(owner) then
-                local cf, size = deliveryGeometry(object, entry)
-                if cf and size then
-                    local relative = cf:PointToObjectSpace(root.Position)
-                    local half = size * 0.5
-                    if math.abs(relative.Y) <= half.Y + 8 then
-                        -- Horizontal distance from the oriented hitbox perimeter.
-                        local dx = math.max(math.abs(relative.X) - half.X, 0)
-                        local dz = math.max(math.abs(relative.Z) - half.Z, 0)
-                        local outside = math.sqrt(dx * dx + dz * dz)
-                        if outside < nearestOutside then nearestOutside = outside end
+        local marked, named = {}, {}
+        for _, plot in ipairs(plots:GetChildren()) do
+            local sign = plot:FindFirstChild("PlotSign")
+            if sign then
+                local marker = sign:FindFirstChild("YourBase", true)
+                local markerKnown, markerMine = false, false
+                if marker then
+                    if marker:IsA("BoolValue") then
+                        markerKnown, markerMine = true, marker.Value == true
+                    else
+                        local okEnabled, enabled = pcall(function() return marker.Enabled end)
+                        if okEnabled and type(enabled) == "boolean" then
+                            markerKnown, markerMine = true, enabled
+                        else
+                            local okValue, value = pcall(function() return marker.Value end)
+                            if okValue and type(value) == "boolean" then markerKnown, markerMine = true, value end
+                        end
+                    end
+                end
+                if markerKnown then
+                    if markerMine then marked[#marked + 1] = plot end
+                else
+                    for _, label in ipairs(sign:GetDescendants()) do
+                        if label:IsA("TextLabel") or label:IsA("TextButton") or label:IsA("TextBox") then
+                            if deliveryOwnerNameMatches(label.Text) then
+                                named[#named + 1] = plot
+                                break
+                            end
+                        end
                     end
                 end
             end
         end
 
-        if nearestOutside <= DELIVERY_TIER_0_DISTANCE then return DELIVERY_TIER_0_SPEED end
-        if nearestOutside <= DELIVERY_TIER_1_DISTANCE then return DELIVERY_TIER_1_SPEED end
-        if nearestOutside <= DELIVERY_TIER_2_DISTANCE then return DELIVERY_TIER_2_SPEED end
-        if nearestOutside <= DELIVERY_TIER_3_DISTANCE then return DELIVERY_TIER_3_SPEED end
+        local owner
+        if #marked == 1 then
+            owner = marked[1]
+        elseif #marked == 0 and #named == 1 then
+            owner = named[1]
+        else
+            -- Use the hub's cached resolver only as a fallback when it points to
+            -- a plot under the same Plots folder; never choose another player's base.
+            local fallback = findMyBase()
+            if fallback and fallback.Parent and fallback:IsDescendantOf(plots) then owner = fallback end
+        end
+        S.delivery.owner = owner
+        S.delivery.ownerCheckedAt = now
+        return owner
+    end
+
+    local function partPerimeterDistance(part, position)
+        if not (part and part.Parent and part:IsA("BasePart")) then return math.huge end
+        local relative = part.CFrame:PointToObjectSpace(position)
+        local half = part.Size * 0.5
+        local dx = math.max(math.abs(relative.X) - half.X, 0)
+        local dz = math.max(math.abs(relative.Z) - half.Z, 0)
+        -- Delivery checks are horizontal. Giant characters can put the root
+        -- well above the hitbox, so a vertical cutoff incorrectly disabled V1/V2/V3.
+        return math.sqrt(dx * dx + dz * dz)
+    end
+
+    local function deliveryGeometryDistance(object, entry, position)
+        if object:IsA("BasePart") then return partPerimeterDistance(object, position) end
+        if object:IsA("Model") then
+            local ok, cf, size = pcall(function() return object:GetBoundingBox() end)
+            if ok and cf and size then
+                local relative = cf:PointToObjectSpace(position)
+                local half = size * 0.5
+                local dx = math.max(math.abs(relative.X) - half.X, 0)
+                local dz = math.max(math.abs(relative.Z) - half.Z, 0)
+                return math.sqrt(dx * dx + dz * dz)
+            end
+        end
+        local parts = entry.parts
+        if not parts then
+            parts = {}
+            for _, descendant in ipairs(object:GetDescendants()) do
+                if descendant:IsA("BasePart") then parts[#parts + 1] = descendant end
+            end
+            entry.parts = parts
+        end
+        local best = math.huge
+        for _, part in ipairs(parts) do
+            if part and part.Parent and part:IsDescendantOf(object) then
+                local distance = partPerimeterDistance(part, position)
+                if distance < best then best = distance end
+            end
+        end
+        return best
+    end
+
+    function S.deliveryDistance(root, position)
+        local plots = S.delivery.plots
+        if not (root and root.Parent and plots and plots.Parent and typeof(position) == "Vector3") then
+            return math.huge
+        end
+        local owner = resolveDeliveryOwner(plots)
+        if not owner or not owner.Parent or not owner:IsDescendantOf(plots) then return math.huge end
+
+        -- Re-check direct descendants once per owner refresh. This covers games
+        -- where DeliveryHitbox streams in before the DescendantAdded listener.
+        local direct = owner:FindFirstChild("DeliveryHitbox", true)
+        if direct and not S.delivery.objects[direct] then S.delivery.objects[direct] = {} end
+
+        local nearest = math.huge
+        for object, entry in pairs(S.delivery.objects) do
+            if not object.Parent or not object:IsDescendantOf(plots) or object.Name ~= "DeliveryHitbox" then
+                S.delivery.objects[object] = nil
+            elseif object:IsDescendantOf(owner) then
+                local distance = deliveryGeometryDistance(object, entry, position)
+                if distance < nearest then nearest = distance end
+            end
+        end
+        return nearest
+    end
+
+    function S.deliverySpeed(root, moveDir, approachSpeed)
+        local version = math.floor(tonumber(FUNHUBFx.getSetting("antiDeliveryVersion", 1)) or 1)
+        version = math.clamp(version, 1, 3)
+        -- V2 is deliberately constant and does not depend on hitbox streaming
+        -- or perimeter geometry. Eligibility (carrying a Giant) is checked by S.choose.
+        if version == 2 then
+            S.deliveryStatus = "V2 ACTIVE · SPEED 12"
+            return 12
+        end
+
+        local currentDistance = S.deliveryDistance(root, root.Position)
+        if currentDistance == math.huge then
+            S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
+            return nil
+        end
+
+        if version == 3 then
+            local direction = typeof(moveDir) == "Vector3" and Vector3.new(moveDir.X, 0, moveDir.Z) or Vector3.zero
+            if currentDistance <= 0.15 then
+                S.deliveryStatus = "V3 ACTIVE · SPEED 7"
+                return 7
+            end
+            if direction.Magnitude > 0.05 then
+                local speed = math.clamp(tonumber(approachSpeed) or 30, 1, 200)
+                local lookAheadTime = IsMobile and 0.55 or 0.4
+                local lookAhead = root.Position + direction.Unit * speed * lookAheadTime
+                local projectedDistance = S.deliveryDistance(root, lookAhead)
+                -- A small tolerance avoids missing the zone because of frame
+                -- steps, touch joystick sampling and streamed hitbox boundaries.
+                if projectedDistance <= 1.25 then
+                    S.deliveryStatus = "V3 APPROACH · SPEED 7"
+                    return 7
+                end
+            end
+            S.deliveryStatus = string.format("V3 READY · %.1f STUDS", currentDistance)
+            return nil
+        end
+
+        if currentDistance <= DELIVERY_TIER_0_DISTANCE then
+            S.deliveryStatus = "V1 · SPEED 6"
+            return DELIVERY_TIER_0_SPEED
+        elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
+            S.deliveryStatus = "V1 · SPEED 12"
+            return DELIVERY_TIER_1_SPEED
+        elseif currentDistance <= DELIVERY_TIER_2_DISTANCE then
+            S.deliveryStatus = "V1 · SPEED 34"
+            return DELIVERY_TIER_2_SPEED
+        elseif currentDistance <= DELIVERY_TIER_3_DISTANCE then
+            S.deliveryStatus = "V1 · SPEED 37"
+            return DELIVERY_TIER_3_SPEED
+        end
+        S.deliveryStatus = string.format("V1 READY · %.1f STUDS", currentDistance)
         return nil
     end
 
@@ -7449,41 +7632,55 @@ do
         end
         return Vector3.zero
     end
-    function S.release()
-        -- Do not leave a tiered Anti Delivery velocity latched after leaving
-        -- the approach bands, disabling the toggle, or respawning.
-        if S.mode == "Delivery" and S.root and S.root.Parent then
-            local velocity = S.root.AssemblyLinearVelocity
-            S.root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
+    S.walkHumanoid, S.baseWalkSpeed, S.lastAppliedWalkSpeed = nil, nil, nil
+    function S.clearForce()
+        if S.force then pcall(function() S.force:Destroy() end); S.force = nil end
+        if S.attachment then pcall(function() S.attachment:Destroy() end); S.attachment = nil end
+        if S.attachmentSecondary then pcall(function() S.attachmentSecondary:Destroy() end); S.attachmentSecondary = nil end
+    end
+    function S.restoreWalkSpeed()
+        local hum = S.walkHumanoid
+        if hum and hum.Parent and S.baseWalkSpeed ~= nil then
+            local current = tonumber(hum.WalkSpeed)
+            -- Restore only if the currently visible value is still ours. If the
+            -- game/server changed it independently, do not overwrite that update.
+            if current and (S.lastAppliedWalkSpeed == nil or math.abs(current - S.lastAppliedWalkSpeed) <= 0.75) then
+                pcall(function() hum.WalkSpeed = S.baseWalkSpeed end)
+            end
         end
-        if S.force then S.force:Destroy() S.force = nil end
-        if S.attachment then S.attachment:Destroy() S.attachment = nil end
+        S.walkHumanoid, S.baseWalkSpeed, S.lastAppliedWalkSpeed = nil, nil, nil
+    end
+    function S.applyHumanoidSpeed(hum, root, speed, mode)
+        if not (hum and hum.Parent and root and root.Parent) then return end
+        if S.walkHumanoid ~= hum then
+            S.restoreWalkSpeed()
+            S.walkHumanoid = hum
+            S.baseWalkSpeed = hum.WalkSpeed
+        end
+        S.clearForce()
+        local target = math.clamp(tonumber(speed) or 16, 1, 200)
+        if math.abs((tonumber(hum.WalkSpeed) or 16) - target) > 0.1 then
+            hum.WalkSpeed = target
+        end
+        S.lastAppliedWalkSpeed = target
+        S.root, S.mode = root, mode or "Walk"
+        FUNHUBFx.potionSpeedActive = mode == "Delivery" or mode == "PotionNormal"
+            or mode == "PotionCarry" or mode == "PotionCloak"
+    end
+    function S.release()
+        S.restoreWalkSpeed()
+        S.clearForce()
         S.root, S.mode = nil, "Off"
+        S.potionProfileSpeed, S.potionProfileMode = nil, nil
+        S.profileDirection, S.profileDirectionAt = Vector3.zero, 0
         FUNHUBFx.potionSpeedActive = false
     end
     function S.suspend()
-        if S.force and S.force.Parent then S.force.Enabled = false end
+        S.restoreWalkSpeed()
+        S.clearForce()
         S.mode = "Paused"
+        S.potionProfileSpeed, S.potionProfileMode = nil, nil
         FUNHUBFx.potionSpeedActive = false
-    end
-    function S.build(root)
-        if S.root == root and S.force and S.force.Parent == root
-            and S.attachment and S.attachment.Parent == root then return end
-        S.release()
-        S.root = root
-        S.attachment = Instance.new("Attachment")
-        S.attachment.Name, S.attachment.Parent = "FHMovementAttachment", root
-        S.force = Instance.new("LinearVelocity")
-        S.force.Name = "FHMovementVelocity"
-        S.force.Enabled = false
-        S.force.Attachment0 = S.attachment
-        S.force.RelativeTo = Enum.ActuatorRelativeTo.World
-        S.force.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
-        S.force.ForceLimitsEnabled = true
-        S.force.ForceLimitMode = Enum.ForceLimitMode.PerAxis
-        S.force.MaxAxesForce = Vector3.new(math.huge, 0, math.huge)
-        S.force.VectorVelocity = Vector3.zero
-        S.force.Parent = root
     end
     function S.flyTool(char)
         for _, tool in ipairs(char:GetChildren()) do
@@ -7501,24 +7698,70 @@ do
         if not value or value ~= value or math.abs(value) == math.huge then value = fallback end
         return math.clamp(value, low, high)
     end
-    function S.choose(char, hum, flying, carrying)
-        -- Anti Delivery tiers always win over normal/carpet/cloak profiles while
-        -- a Giant is being carried, on both desktop keyboard and mobile joystick.
-        if carrying and FUNHUBFx.getSetting("antiDeliveryFailed", false) == true and not potionState.stopped then
-            local root = char:FindFirstChild("HumanoidRootPart")
-            local isGiant = root and root.Size.Y > 2.5
-            if not isGiant then
-                local ok, giant = pcall(potionState.isGiant, char)
-                isGiant = ok and giant == true
+    function S.isCarryingForDelivery(char)
+        if isStealBoostLive() then return true end
+        -- Some mobile sessions expose only the active StealingIndex rather than
+        -- the boolean Stealing attribute. Treat a non-empty index as carry state.
+        for _, object in ipairs({ player, char }) do
+            if object then
+                local ok, index = pcall(function() return object:GetAttribute("StealingIndex") end)
+                if ok and index ~= nil and tostring(index) ~= "" and tostring(index) ~= "false" and tostring(index) ~= "0" then
+                    return true
+                end
             end
-            if root and isGiant then
-                local deliverySpeed = S.deliverySpeed(root)
-                if deliverySpeed then return deliverySpeed, "Delivery" end
+        end
+        return false
+    end
+
+    function S.choose(char, hum, flying, carrying)
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        local carryState = carrying == true or S.isCarryingForDelivery(char)
+        local giant = false
+        if root then
+            giant = root.Size.Y > 2.5 or potionState.active == true
+            if not giant then
+                local ok, result = pcall(potionState.isGiant, char)
+                giant = ok and result == true
             end
         end
 
-        -- Match the supplied standalone controller: the exact equipped Tool
-        -- temporarily overrides the selected Normal/Carry profile.
+        -- Anti Delivery versions are independent of potionState's background
+        -- observer. They remain active whenever a Giant is carried and the UI
+        -- toggle is enabled, including touch clients with missing bool aliases.
+        if root and carryState and giant and FUNHUBFx.getSetting("antiDeliveryFailed", false) == true then
+            local moveDir = S.moveDirection(hum)
+            local approachSpeed
+            if FUNHUBFx.potionSpeed and giant then
+                local useCarrySpeed = carryState and FUNHUBFx.carrySpeedEnabled == true
+                approachSpeed = useCarrySpeed
+                    and S.number("carrySpeedValue", 35, 1, 200)
+                    or S.number("normalSpeedValue", 65, 1, 200)
+            elseif FUNHUBFx.speedOn then
+                approachSpeed = S.number("walkSpeedValue", 30, 16, 80)
+            else
+                approachSpeed = tonumber(hum.WalkSpeed) or 30
+            end
+            local deliverySpeed = S.deliverySpeed(root, moveDir, approachSpeed)
+            if deliverySpeed then return deliverySpeed, "Delivery" end
+        elseif FUNHUBFx.getSetting("antiDeliveryFailed", false) ~= true then
+            S.deliveryStatus = "OFF"
+        elseif not carryState or not giant then
+            S.deliveryStatus = "WAITING FOR GIANT CARRY"
+        end
+
+        -- Selected Potion Speed has priority over Carpet Speed. Previously an
+        -- equipped flying tool plus Carpet toggle could steal movement ownership,
+        -- so the selected Normal/Carry value never reached AssemblyLinearVelocity.
+        -- Giant Potion Speed only owns movement while the Giant effect is active.
+        -- Carry Speed automatically selects its own value while Stealing/carrying.
+        if FUNHUBFx.potionSpeed and giant then
+            local useCarrySpeed = carryState and FUNHUBFx.carrySpeedEnabled == true
+            if useCarrySpeed then
+                return S.number("carrySpeedValue", 35, 1, 200), "PotionCarry"
+            end
+            return S.number("normalSpeedValue", 65, 1, 200), "PotionNormal"
+        end
+
         if FUNHUBFx.cloakSpeedEnabled then
             local cloak = char:FindFirstChild("Invisibility Cloak")
             if cloak and cloak:IsA("Tool") and cloak.Parent == char then
@@ -7526,26 +7769,13 @@ do
             end
         end
 
-        -- Preserve the native flight controller only while the Hub's Carpet Speed
-        -- feature is enabled. A held broom/wings/carpet must NOT block Potion Speed
-        -- when Carpet Speed is off (the old early return caused the speed bug).
         if flying and FUNHUBFx.carpet then
             return S.number("carpetSpeedValue", 130, 16, 500), "Carpet"
         end
 
-        -- Normal / Carry are explicit selectable modes, just like the supplied
-        -- VRX7 panel. They share this movement owner, so no second velocity loop
-        -- competes with the Hub's delivery, carpet, and character-state logic.
-        if FUNHUBFx.potionSpeed then
-            if FUNHUBFx.potionSpeedMode == "CARRY" then
-                return S.number("carrySpeedValue", 35, 1, 200), "PotionCarry"
-            end
-            return S.number("normalSpeedValue", 65, 1, 200), "PotionNormal"
-        end
-
-        if carrying then
+        if carryState then
             if _G.FUNHUB_SemiTP_SpeedBoost then return stealSpeed(), "Steal" end
-            return -- Carrying never falls through into walk/carpet speed.
+            return
         elseif FUNHUBFx.speedOn then
             return S.number("walkSpeedValue", 30, 16, 80), "Walk"
         end
@@ -7556,44 +7786,73 @@ do
             return hum.WalkSpeed, "Instant Walk"
         end
     end
-    -- Exact profile movement from the supplied controller. This function owns
-    -- Normal / Carry / Cloak. Tiered Anti Delivery uses the Heartbeat actuator below.
+
+    -- Reference Normal / Carry speed engine from the user's supplied VRX7 script.
+    -- It applies horizontal AssemblyLinearVelocity in both physics phases and
+    -- deliberately preserves the vertical component. It does not use metatable
+    -- hooks, fake velocity reads, remote calls, or network-owner spoofing.
+    S.profileDirection = Vector3.zero
+    S.profileDirectionAt = 0
     function S.applyPotionProfile()
         if S.stopped or not FUNHUB_ALIVE() then return end
+        local mode = S.potionProfileMode
+        local speed = tonumber(S.potionProfileSpeed)
+        if mode ~= "Delivery" and mode ~= "PotionNormal" and mode ~= "PotionCarry" and mode ~= "PotionCloak" then return end
+        if not speed or speed ~= speed or math.abs(speed) == math.huge then return end
+
         local char = player.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         local root = char and char:FindFirstChild("HumanoidRootPart")
-        if not (char and hum and root) or hum.Health <= 0 then return end
-
+        if not (char and hum and root and root.Parent and hum.Health > 0) then return end
+        if S.root ~= root then S.root = root end
+        if root.Anchored or hum.Sit or hum.PlatformStand or _G.FUNHUB_SemiTP_Busy
+            or _G.FUNHUB_SemiTP_ResetBusy or _G.FUNHUB_SemiTP_InputLock then return end
         local state = hum:GetState()
-        if root.Anchored or hum.Sit or _G.FUNHUB_SemiTP_Busy or _G.FUNHUB_SemiTP_ResetBusy
-            or _G.FUNHUB_SemiTP_InputLock or hum.PlatformStand
-            or state == Enum.HumanoidStateType.Physics
-            or state == Enum.HumanoidStateType.Ragdoll
-            or state == Enum.HumanoidStateType.FallingDown
-            or state == Enum.HumanoidStateType.GettingUp then
-            lastMoveDir = Vector3.zero
-            return
-        end
+        if state == Enum.HumanoidStateType.Physics or state == Enum.HumanoidStateType.Ragdoll
+            or state == Enum.HumanoidStateType.FallingDown then return end
 
-        local flying = S.flyTool(char) ~= nil
-        local speed, mode = S.choose(char, hum, flying, isStealBoostLive())
-        if mode == "Delivery" then return end -- Delivery is applied by the persistent actuator below.
-        if mode ~= "PotionNormal" and mode ~= "PotionCarry" and mode ~= "PotionCloak" then
-            return
-        end
-
+        -- Use the hub's shared movement-direction resolver. It reads Humanoid.MoveDirection
+        -- first and falls back to PlayerModule's thumbstick vector on touch clients.
         local direction = S.moveDirection(hum)
+        if typeof(direction) ~= "Vector3" then direction = Vector3.zero end
+        direction = Vector3.new(direction.X, 0, direction.Z)
+        if direction.Magnitude > 1 then direction = direction.Unit end
 
-        local velocity = root.AssemblyLinearVelocity
+        -- Reuse one Plane LinearVelocity while this profile owns movement. This is
+        -- the same stable X/Z actuator pattern used by the supplied Booster source,
+        -- without its metatable hooks or velocity-spoofing code.
+        local force = S.force
+        local attachment = S.attachment
+        local secondary = S.attachmentSecondary
+        if not (force and force.Parent == root and attachment and attachment.Parent == root
+            and secondary and secondary.Parent == root) then
+            S.clearForce()
+            attachment = Instance.new("Attachment")
+            attachment.Name = "FUNHUB_PotionSpeed_Attachment0"
+            attachment.Parent = root
+            secondary = Instance.new("Attachment")
+            secondary.Name = "FUNHUB_PotionSpeed_Attachment1"
+            secondary.Parent = root
+            force = Instance.new("LinearVelocity")
+            force.Name = "FUNHUB_PotionSpeed_LinearVelocity"
+            force.Attachment0 = attachment
+            force.Attachment1 = secondary
+            force.VelocityConstraintMode = Enum.VelocityConstraintMode.Plane
+            force.PrimaryTangentAxis = Vector3.new(1, 0, 0)
+            force.SecondaryTangentAxis = Vector3.new(0, 0, 1)
+            force.RelativeTo = Enum.ActuatorRelativeTo.World
+            force.MaxForce = 1000000
+            force.PlaneVelocity = Vector2.zero
+            force.Parent = root
+            S.force, S.attachment, S.attachmentSecondary = force, attachment, secondary
+        end
+
+        local planeVelocity = Vector2.zero
         if direction.Magnitude > 0.05 then
             local unit = direction.Unit
-            root.AssemblyLinearVelocity = Vector3.new(unit.X * speed, velocity.Y, unit.Z * speed)
-        else
-            root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
+            planeVelocity = Vector2.new(unit.X * speed, unit.Z * speed)
         end
-        S.root, S.mode = root, mode
-        FUNHUBFx.potionSpeedActive = true
+        force.PlaneVelocity = planeVelocity
     end
     function S.step(dt)
         if S.stopped then return end
@@ -7608,77 +7867,50 @@ do
         if root.Anchored or hum.Sit or _G.FUNHUB_SemiTP_Busy or _G.FUNHUB_SemiTP_ResetBusy
             or _G.FUNHUB_SemiTP_InputLock or (not flying and (hum.PlatformStand
                 or state == Enum.HumanoidStateType.Physics or state == Enum.HumanoidStateType.FallingDown
-                or state == Enum.HumanoidStateType.Ragdoll or state == Enum.HumanoidStateType.GettingUp)) then
+                or state == Enum.HumanoidStateType.Ragdoll)) then
             lastMoveDir = Vector3.zero
             S.release() return
         end
         local speed, mode = S.choose(char, hum, flying, isStealBoostLive())
         if not speed then
-            -- Drop the last horizontal boost when Carpet or a speed profile is disabled.
-            if S.root == root and (S.mode == "Carpet" or S.mode == "Delivery" or S.mode == "PotionNormal"
-                or S.mode == "PotionCarry" or S.mode == "PotionCloak") then
-                local velocity = root.AssemblyLinearVelocity
-                root.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
-            end
-            S.release() return
-        end
-        local flat = S.moveDirection(hum)
-
-        -- Delivery uses a persistent horizontal actuator. This is more reliable
-        -- on touch clients than setting AssemblyLinearVelocity once per frame.
-        if mode == "Delivery" then
-            if hum.WalkSpeed <= 0 then S.suspend() return end
-            local direction = S.moveDirection(hum)
-            S.build(root)
-            S.force.VectorVelocity = direction.Magnitude > 0.01
-                and Vector3.new(direction.X * speed, 0, direction.Z * speed) or Vector3.zero
-            S.force.Enabled = true
-            S.root, S.mode = root, "Delivery"
-            FUNHUBFx.potionSpeedActive = true
-            return
-        end
-
-        -- Normal / Carry / Cloak remain owned by the Pre/PostSimulation profile.
-        if mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak" then
-            if S.force or S.root ~= root then S.release() end
-            S.root, S.mode = root, mode
-            FUNHUBFx.potionSpeedActive = true
+            -- Do not zero horizontal velocity when a toggle is released: that
+            -- creates a visible braking snap on touch clients.
+            S.release()
             return
         end
 
         if mode == "Carpet" then
-            -- DatShawn/SABCOM carpet path: boost an equipped fly tool without
-            -- adding a second constraint that fights its native flight controller.
-            if S.force or S.root ~= root then S.release() end
-            S.root, S.mode = root, mode
+            -- Keep the native flight controller for flying tools, but restore any
+            -- ground WalkSpeed override before applying the carpet-specific speed.
+            S.restoreWalkSpeed()
+            S.clearForce()
+            S.potionProfileSpeed, S.potionProfileMode = nil, nil
+            local flat = S.moveDirection(hum)
+            local velocity = flat.Magnitude > 0.001
+                and flat.Unit * speed or Vector3.zero
+            S.root, S.mode = root, "Carpet"
             FUNHUBFx.potionSpeedActive = false
-            local velocity = flat.Magnitude > 0.001 and flat.Unit * math.min(flat.Magnitude, 1) * speed or Vector3.zero
-            root.AssemblyLinearVelocity = Vector3.new(velocity.X, root.AssemblyLinearVelocity.Y, velocity.Z)
-            return
-        end
-        if mode == "Steal" then
-            -- Preserve this build's regular-steal movement and delivery-box guard.
-            S.release()
-            if flat.Magnitude <= 0.001 or hum.FloorMaterial == Enum.Material.Air then return end
-            local myBase = findMyBase()
-            if myBase and myBase:FindFirstChild("DeliveryHitbox") then
-                local box = Workspace:FindFirstChild("SpeedRestoreBox")
-                if box and box:IsA("BasePart") then
-                    local rel, half = box.CFrame:PointToObjectSpace(root.Position), box.Size / 2
-                    if math.abs(rel.X) < half.X and math.abs(rel.Z) < half.Z then return end
-                end
+            if flat.Magnitude > 0.001 then
+                root.AssemblyLinearVelocity = Vector3.new(velocity.X, root.AssemblyLinearVelocity.Y, velocity.Z)
             end
-            local extra = math.max(speed - hum.WalkSpeed, 0)
-            if extra > 0 then root.CFrame = root.CFrame + flat * extra * math.clamp(dt, 0, 0.1) end
-            S.mode = mode
             return
         end
-        if flat.Magnitude <= 0.001 or hum.WalkSpeed <= 0 then S.suspend() return end
-        S.build(root)
-        S.force.VectorVelocity = flat.Unit * math.min(flat.Magnitude, 1) * speed
-        S.force.Enabled = true
-        S.mode = mode
-        FUNHUBFx.potionSpeedActive = mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak"
+
+        if mode == "Delivery" or mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak" then
+            -- Potion and Anti Delivery share one persistent horizontal Plane actuator.
+            -- Keep it alive between Heartbeat selection ticks; release() destroys it.
+            S.restoreWalkSpeed()
+            S.potionProfileSpeed = math.clamp(tonumber(speed) or 16, 1, 200)
+            S.potionProfileMode = mode
+            S.root, S.mode = root, mode
+            FUNHUBFx.potionSpeedActive = true
+            return
+        end
+
+        S.potionProfileSpeed, S.potionProfileMode = nil, nil
+        -- Walk, Steal and Anti Delivery keep their existing shared Humanoid owner.
+        -- No CFrame nudges or duplicate LinearVelocity are used for these modes.
+        S.applyHumanoidSpeed(hum, root, speed, mode)
     end
     function S.stop()
         if S.stopped then return end
@@ -7709,29 +7941,24 @@ do
             end
         end
     end
-    -- One shared throttle prevents PreSimulation and PostSimulation from doing
-    -- duplicate work in the same frame. Mobile profiles update at 30Hz; desktop
-    -- profiles retain the native frame rate. Anti Delivery remains on Heartbeat.
-    local nextPotionProfileAt = 0
-    local potionProfileInterval = IsMobile and (1 / 30) or (1 / 60)
+    -- Heartbeat selects the active owner/profile. Potion speed itself is applied
+    -- in both physics phases, matching the supplied VRX7 standalone controller.
     local function runPotionProfile()
-        local now = os.clock()
-        if now < nextPotionProfileAt then return end
-        nextPotionProfileAt = now + potionProfileInterval
         local ok, err = pcall(S.applyPotionProfile)
-        if not ok then
-            S.release()
-            if not S.warned then
-                S.warned = true
-                warn("[FUNHUB potion speed] " .. tostring(err))
-            end
+        if not ok and not S.warnedPotion then
+            S.warnedPotion = true
+            warn("[FUNHUB Potion Speed] " .. tostring(err))
         end
     end
-    -- Anti Delivery is driven by its persistent actuator at 30Hz on mobile.
-    -- Potion profiles share one throttled callback instead of running twice per frame.
     S.links[#S.links + 1] = RunService.Heartbeat:Connect(runMovementPhase)
-    S.links[#S.links + 1] = RunService.PreSimulation:Connect(runPotionProfile)
-    S.links[#S.links + 1] = RunService.PostSimulation:Connect(runPotionProfile)
+    local preSignal, postSignal
+    pcall(function() preSignal = RunService.PreSimulation end)
+    pcall(function() postSignal = RunService.PostSimulation end)
+    if preSignal then S.links[#S.links + 1] = preSignal:Connect(runPotionProfile) end
+    if postSignal then S.links[#S.links + 1] = postSignal:Connect(runPotionProfile) end
+    if not preSignal and not postSignal then
+        S.links[#S.links + 1] = RunService.Heartbeat:Connect(runPotionProfile)
+    end
     S.links[#S.links + 1] = player.CharacterRemoving:Connect(S.release)
     S.links[#S.links + 1] = player.CharacterAdded:Connect(S.release)
 end
@@ -10049,7 +10276,8 @@ function U.selectTab(name)
     U.set("tab", name)
 end
 for i, name in ipairs(tabOrder) do
-    local b = U.text("TextButton", tabBar, name, 13, WM, C.DIM, Enum.TextXAlignment.Center)
+    local tabLabel = name == "Stealing" and "Main" or name
+    local b = U.text("TextButton", tabBar, tabLabel, 13, WM, C.DIM, Enum.TextXAlignment.Center)
     b.Size = UDim2.new(TAB_W[name], 0, 1, 0)
     U.round(b, 12)
     b.LayoutOrder = i
@@ -11267,6 +11495,7 @@ F.speedSync = function()
     FUNHUBFx.cloakSpeedValue = safeSpeed("cloakSpeedValue", 50)
     FUNHUBFx.cloakSpeedEnabled = U.get("cloakSpeedEnabled", true) == true
     FUNHUBFx.potionSpeedMode = U.get("potionSpeedMode", "NORMAL") == "CARRY" and "CARRY" or "NORMAL"
+    FUNHUBFx.carrySpeedEnabled = U.get("carrySpeedEnabled", true) == true
 
     -- Retain old config compatibility while the new Carry Speed owns the value.
     AC.giantSpeed = FUNHUBFx.carrySpeedValue
@@ -11311,61 +11540,84 @@ U.toggle(carpetWin.card, "Enabled", { chip = "carpet", get = function() return F
 U.toggle(carpetWin.card, "Auto Equip", acOpt("carpetEquip", false))
 U.slider(carpetWin.card, "Carpet Speed", 16, 500, 1, function() return F.num("carpetSpeedValue", 130) end, function(v) F.setNum("carpetSpeedValue", math.max(v, 16)) end)
 
-local potionWin = U.sub("Potion Speed", "potionSpeed")
-U.toggle(potionWin.card, "Enabled", acOpt("speedGiant", true, F.speedSync))
-U.slider(potionWin.card, "Normal Speed", 1, 200, 1,
-    function() return U.get("normalSpeedValue", 65) end,
-    function(v) U.set("normalSpeedValue", v) F.speedSync() end)
-U.slider(potionWin.card, "Carry Speed", 1, 200, 1,
-    function() return U.get("carrySpeedValue", U.get("giantSpeed", 35)) end,
-    function(v) U.set("carrySpeedValue", v) U.set("giantSpeed", v) F.speedSync() end)
+local potionWin = U.sub("Potion Speed Options", "potionSpeed")
+-- Core Giant / Carry Speed controls now live directly on Main.
 U.slider(potionWin.card, "Invisibility Speed", 1, 200, 1,
     function() return U.get("cloakSpeedValue", 50) end,
     function(v) U.set("cloakSpeedValue", v) F.speedSync() end)
 U.toggle(potionWin.card, "Cloak Speed Override", acOpt("cloakSpeedEnabled", true, F.speedSync))
 
-local potionModeRow = U.row(potionWin.card, 56)
-local potionModeLabel = U.text("TextLabel", potionModeRow, "SPEED MODE: NORMAL", 10, WB, C.DIM)
-potionModeLabel.Position = UDim2.fromOffset(10, 2)
-potionModeLabel.Size = UDim2.new(1, -20, 0, 14)
-local function setPotionMode(mode)
-    U.set("potionSpeedMode", mode)
-    F.speedSync()
-    potionModeLabel.Text = "SPEED MODE: " .. mode
+-- Live Potion readout: show the selected target and measured horizontal root
+-- velocity, not the unrelated base WalkSpeed which Potion profiles leave intact.
+local appliedPotionSpeedRow = U.row(potionWin.card, 24)
+local appliedPotionSpeedLabel = U.text("TextLabel", appliedPotionSpeedRow, "POTION SPEED: --", 10, WB, C.DIM)
+appliedPotionSpeedLabel.Size = UDim2.fromScale(1, 1)
+R.rows[#R.rows + 1] = function()
+    if not appliedPotionSpeedLabel.Parent then return end
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local motion = FUNHUBFx.motion
+    local owner = motion and motion.mode or "Off"
+    if motion and motion.potionProfileSpeed then
+        local velocity = root and root.AssemblyLinearVelocity or Vector3.zero
+        local horizontal = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+        local prefix = owner == "Delivery" and "DELIVERY" or "POTION"
+        appliedPotionSpeedLabel.Text = prefix .. ": " .. tostring(math.floor(motion.potionProfileSpeed + 0.5))
+            .. "  ·  MOVE: " .. tostring(math.floor(horizontal + 0.5)) .. "  ·  " .. tostring(owner)
+    else
+        local actual = hum and tonumber(hum.WalkSpeed) or nil
+        appliedPotionSpeedLabel.Text = actual
+            and ("WALK: " .. tostring(math.floor(actual + 0.5)) .. "  ·  " .. tostring(owner))
+            or "POTION SPEED: --"
+    end
 end
-local function makePotionModeButton(label, xScale, mode)
-    local b = U.text("TextButton", potionModeRow, label, 10, WB, C.WHITE, Enum.TextXAlignment.Center)
-    b.Position = UDim2.new(xScale, 0, 0, 24)
-    b.Size = UDim2.new(0.5, -15, 0, 22)
-    b.BackgroundTransparency = 0
-    b.BackgroundColor3 = C.ELEM
-    b.AutoButtonColor = false
-    U.round(b, 7)
-    U.stroke(b, 1)
-    U.on(b.Activated, function() setPotionMode(mode) end)
-    return b
-end
-local potionNormalButton = makePotionModeButton("USE NORMAL", 0, "NORMAL")
-local potionCarryButton = makePotionModeButton("USE CARRY", 0.5, "CARRY")
-local function refreshPotionMode()
-    local mode = U.get("potionSpeedMode", "NORMAL") == "CARRY" and "CARRY" or "NORMAL"
-    potionModeLabel.Text = "SPEED MODE: " .. mode
-    potionNormalButton.BackgroundColor3 = mode == "NORMAL" and C.A1 or C.ELEM
-    potionCarryButton.BackgroundColor3 = mode == "CARRY" and C.A1 or C.ELEM
-    potionNormalButton.TextColor3 = mode == "NORMAL" and C.WHITE or C.DIM
-    potionCarryButton.TextColor3 = mode == "CARRY" and C.WHITE or C.DIM
-end
-R.rows[#R.rows + 1] = refreshPotionMode
-refreshPotionMode()
 U.toggle(potionWin.card, "Auto Potion on Grab", acOpt("autoPotionOnSteal", true, F.autoPotionSync))
 
 -- NoName Purple styled Booster V2 panel. These controls intentionally reuse the
 -- hub's existing movement/potion owners instead of adding a second physics loop.
-local boosterV2Win = U.sub("Booster V2", "boosterV2")
+local boosterV2Win = U.sub("Booster Panel", "boosterV2")
+local deliveryModeWin = U.sub("Anti Delivery Version", "antiDeliveryVersion")
+local deliveryModeStatusRow = U.row(deliveryModeWin.card, 28)
+local deliveryModeStatusLabel = U.text("TextLabel", deliveryModeStatusRow, "ACTIVE VERSION: V1", 11, WB, C.DIM)
+deliveryModeStatusLabel.Size = UDim2.fromScale(1, 1)
+local deliveryRuntimeRow = U.row(deliveryModeWin.card, 24)
+local deliveryRuntimeLabel = U.text("TextLabel", deliveryRuntimeRow, "DELIVERY: WAITING", 9, WB, C.DIM)
+deliveryRuntimeLabel.Size = UDim2.fromScale(1, 1)
+R.rows[#R.rows + 1] = function()
+    if not deliveryRuntimeLabel.Parent then return end
+    local motion = FUNHUBFx.motion
+    deliveryRuntimeLabel.Text = "DELIVERY: " .. tostring(motion and motion.deliveryStatus or "WAITING")
+end
+local function refreshDeliveryMode()
+    local version = math.clamp(math.floor(tonumber(U.get("antiDeliveryVersion", 1)) or 1), 1, 3)
+    local descriptions = {
+        [1] = "V1 · Current tiers: 4→6 / 10→12 / 15→34 / 20→37",
+        [2] = "V2 · Constant 12 speed while carrying a Giant",
+        [3] = "V3 · Onyx style: 7 inside the delivery zone / look-ahead",
+    }
+    deliveryModeStatusLabel.Text = "ACTIVE VERSION: V" .. tostring(version)
+    deliveryModeStatusLabel:SetAttribute("DeliveryModeDescription", descriptions[version])
+end
+local function setDeliveryVersion(version)
+    U.set("antiDeliveryVersion", math.clamp(math.floor(tonumber(version) or 1), 1, 3))
+    if F.movementSync then F.movementSync() end
+    refreshDeliveryMode()
+end
+U.button(deliveryModeWin.card, "V1 · Current 6 / 12 / 34 / 37 tiers", function() setDeliveryVersion(1) end)
+U.button(deliveryModeWin.card, "V2 · Constant speed 12", function() setDeliveryVersion(2) end)
+U.button(deliveryModeWin.card, "V3 · Onyx style speed 7", function() setDeliveryVersion(3) end)
+R.rows[#R.rows + 1] = refreshDeliveryMode
+refreshDeliveryMode()
 U.toggle(boosterV2Win.card, "Booster", {
     get = function() return U.get("speedMaster", F.speedMasterDef) end,
-    set = function(v) U.set("speedMaster", v) F.speedSync() end,
+    set = function(v)
+        U.set("speedMaster", v)
+        U.set("speedWalk", v == true)
+        F.speedSync()
+    end,
 })
+U.toggle(boosterV2Win.card, "Walk Speed Enabled", acOpt("speedWalk", F.cfg("moveSpeedEnabled"), F.speedSync))
 U.slider(boosterV2Win.card, "Walk Speed", 16, 80, 1,
     function() return F.num("walkSpeedValue", 30) end,
     function(v) F.setNum("walkSpeedValue", math.clamp(v, 16, 80)) end)
@@ -11383,17 +11635,11 @@ U.toggle(boosterV2Win.card, "Instant Carpet Speed", {
 U.slider(boosterV2Win.card, "Carpet Speed", 16, 500, 1,
     function() return F.num("carpetSpeedValue", 130) end,
     function(v) F.setNum("carpetSpeedValue", math.clamp(v, 16, 500)) end)
-U.toggle(boosterV2Win.card, "Giant Potion Speed", acOpt("speedGiant", true, F.speedSync))
-U.slider(boosterV2Win.card, "Normal Potion Speed", 1, 200, 1,
-    function() return U.get("normalSpeedValue", 65) end,
-    function(v) U.set("normalSpeedValue", v) F.speedSync() end)
-U.slider(boosterV2Win.card, "Carry Potion Speed", 1, 200, 1,
-    function() return U.get("carrySpeedValue", U.get("giantSpeed", 35)) end,
-    function(v) U.set("carrySpeedValue", v) U.set("giantSpeed", v) F.speedSync() end)
-U.toggle(boosterV2Win.card, "Anti Delivery Fail V2", {
+U.toggle(boosterV2Win.card, "Anti Delivery Fail", {
     get = function() return U.get("antiDeliveryFailed", false) == true end,
     set = function(v) U.set("antiDeliveryFailed", v == true) F.movementSync() end,
-    tip = "Own DeliveryHitbox perimeter tiers: 4 studs = 6, 10 = 12, 15 = 34, 20 = 37.",
+    dots = function(row) U.openSub(deliveryModeWin) end,
+    tip = "Enable Anti Delivery Fail. Use ⋯ to select V1, V2 or V3.",
 })
 U.toggle(boosterV2Win.card, "FOV / POV Enabled", {
     get = function() return F.cfg("customFovEnabled") end,
@@ -12152,10 +12398,45 @@ do
     local c = U.card(pg, "AUTO STEAL")
     U.toggle(c, "Auto Potion on Grab", { get = function() return U.get("autoPotionOnSteal", true) end,
         set = function(v) U.set("autoPotionOnSteal", v) HubConfig.funhub.autoPotionOnSteal = v F.autoPotionSync() end })
-    U.toggle(c, "Potion Speed", { get = function() return U.get("speedGiant", true) end,
+    U.toggle(c, "Giant Potion Speed", { get = function() return U.get("speedGiant", true) end,
         set = function(v) U.set("speedGiant", v) F.speedSync() end,
         dots = function() U.openSub(potionWin) end,
-        tip = "Normal / Carry speed profiles. Invisibility Cloak can temporarily override the selected speed." })
+        tip = "Applies Giant Speed while the Giant Potion effect is active. Carry Speed can switch automatically while stealing." })
+    U.slider(c, "Giant Speed", 1, 200, 1,
+        function() return U.get("normalSpeedValue", 65) end,
+        function(v) U.set("normalSpeedValue", v) F.speedSync() end)
+    U.toggle(c, "Carry Speed", {
+        get = function() return U.get("carrySpeedEnabled", true) == true end,
+        set = function(v) U.set("carrySpeedEnabled", v == true) F.speedSync() end,
+        tip = "Automatically uses the Carry Speed value while your Stealing/carry state is active."
+    })
+    U.slider(c, "Carry Speed Value", 1, 200, 1,
+        function() return U.get("carrySpeedValue", U.get("giantSpeed", 35)) end,
+        function(v) U.set("carrySpeedValue", v) U.set("giantSpeed", v) F.speedSync() end)
+    U.toggle(c, "Booster Panel", {
+        get = function() return boosterV2Win.f.Visible end,
+        set = function(v) U.showWindow(boosterV2Win.f, v == true) end,
+        tip = "Opens the floating Booster Panel with Walk, Carpet, Anti Delivery, FOV and Anti Die controls."
+    })
+    local mainPotionStatusRow = U.row(c, 24)
+    local mainPotionStatusLabel = U.text("TextLabel", mainPotionStatusRow, "GIANT SPEED: WAITING", 10, WR, C.DIM)
+    mainPotionStatusLabel.Size = UDim2.fromScale(1, 1)
+    R.rows[#R.rows + 1] = function()
+        if not mainPotionStatusLabel.Parent then return end
+        local motion = FUNHUBFx.motion
+        local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+        if motion and motion.potionProfileSpeed then
+            local velocity = root and root.AssemblyLinearVelocity or Vector3.zero
+            local horizontal = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+            mainPotionStatusLabel.Text = string.upper(tostring(motion.mode or "POTION"))
+                .. "  ·  TARGET " .. tostring(math.floor(motion.potionProfileSpeed + 0.5))
+                .. "  ·  MOVE " .. tostring(math.floor(horizontal + 0.5))
+        elseif U.get("speedGiant", true) then
+            mainPotionStatusLabel.Text = "GIANT SPEED: WAITING FOR GIANT EFFECT"
+        else
+            mainPotionStatusLabel.Text = "GIANT SPEED: OFF"
+        end
+    end
     local potionStatusRow = U.row(c, 28)
     local potionStatusLabel = U.text("TextLabel", potionStatusRow, "Potion: Ready", 11, WR, C.DIM)
     potionStatusLabel.Size = UDim2.fromScale(1, 1)
@@ -12172,7 +12453,8 @@ do
         tip = "Nearest brainrot using the supplied grab timing. Auto Potion on Grab drinks just before pickup." })
     U.toggle(c, "Anti Delivery Failed", { get = function() return U.get("antiDeliveryFailed", false) end,
         set = function(v) U.set("antiDeliveryFailed", v) F.movementSync() end,
-        tip = "Giant carry speed near your own DeliveryHitbox: 4 studs = 6 speed, 10 studs = 12 speed, 15 studs = 34 speed, 20 studs = 37 speed. Other bases are ignored." })
+        dots = function(row) U.openSub(deliveryModeWin) end,
+        tip = "Enable Anti Delivery Fail. Use ⋯ to select V1, V2 or V3; only your own DeliveryHitbox is used." })
     U.toggle(c, "Delivery ESP", { get = function() return U.get("delivery", false) end,
         set = F.setDeliveryESP, dots = F.openDeliveryESPSettings,
         tip = "Your delivery zone through walls, distance and an off-screen guide. Works independently of Base ESP." })
@@ -12201,14 +12483,15 @@ do
         set = function(v) U.set("noCameraCollision", v) F.cameraSync() end,
         tip = "Stops the standard camera pushing in at walls; keeps normal zoom and orbit." })
     U.toggle(c, "Speed", { get = function() return U.get("speedMaster", F.speedMasterDef) end,
-        set = function(v) U.set("speedMaster", v) F.speedSync() U.showWindow(speedWin.f, v) end, dots = function() U.openSub(speedWin) end })
+        set = function(v)
+            U.set("speedMaster", v)
+            U.set("speedWalk", v == true)
+            F.speedSync()
+            U.showWindow(speedWin.f, v)
+        end, dots = function() U.openSub(speedWin) end })
     U.toggle(c, "Carpet Speed", { get = function() return FUNHUBFx.carpet end,
         set = function(v) FUNHUBFx.carpet = v HubConfig.carpetSpeedEnabled = v saveHubConfig() U.showWindow(carpetWin.f, v) if F.actionsCarpet then F.actionsCarpet() end end,
         dots = function() U.openSub(carpetWin) end })
-    U.toggle(c, "Booster Panel V2", { get = function() return boosterV2Win.f.Visible end,
-        set = function(v) U.showWindow(boosterV2Win.f, v) end,
-        dots = function() U.openSub(boosterV2Win) end,
-        tip = "Purple Booster V2 panel: Carpet, Giant Potion, Anti Delivery, FOV/POV and Anti Die." })
     U.toggle(c, "Infinite Jump", chipOpt("infJumpEnabled"))
     U.drop(c, "Auto Instant Reset", { "tiny", "balloon", "control", "inverse", "jail", "jumpscare", "morph", "nightvision", "ragdoll", "rocket" },
         { multi = true, none = "None", get = function() return U.get("autoResetCmds", {}) end, set = function(v) U.set("autoResetCmds", v) end })
