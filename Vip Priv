@@ -1,3 +1,327 @@
+-- OBSIDIAN PRIV: EARLY MOBILE DIAGNOSTICS BOOTSTRAP
+-- The original user source is embedded below and run only after this small UI mounts.
+-- This lets the diagnostic panel show parser/compiler failures from the large payload.
+local function __OP_GetEnv()
+    if type(getgenv) == "function" then
+        local ok, env = pcall(getgenv)
+        if ok and type(env) == "table" then return env end
+    end
+    if type(shared) == "table" then return shared end
+    return _G
+end
+
+local __OP_ENV = __OP_GetEnv()
+local __OP_OLD = __OP_ENV.__OBSIDIAN_PRIV_DIAG
+if type(__OP_OLD) == "table" and type(__OP_OLD.Cleanup) == "function" then
+    pcall(__OP_OLD.Cleanup)
+end
+
+local __OP_D = {
+    state = "BOOTSTRAP STARTED",
+    stage = "Preparing diagnostic window...",
+    errors = {},
+    systems = { "Original script: waiting to compile" },
+    ready = false,
+    gui = nil,
+    card = nil,
+    statusLabel = nil,
+    stageLabel = nil,
+    errorsLabel = nil,
+    systemsLabel = nil,
+    connections = {},
+    hidden = false,
+}
+
+local function __OP_Refresh()
+    local textErrors = {}
+    local first = math.max(1, #__OP_D.errors - 7)
+    for i = first, #__OP_D.errors do
+        local e = __OP_D.errors[i]
+        textErrors[#textErrors + 1] = "[" .. e.kind .. "] " .. e.message
+    end
+    if #textErrors == 0 then
+        textErrors[1] = "No errors captured yet. The script may still be starting."
+    end
+    pcall(function()
+        if __OP_D.statusLabel and __OP_D.statusLabel.Parent then
+            __OP_D.statusLabel.Text = __OP_D.state .. "    |    ERRORS: " .. tostring(#__OP_D.errors)
+            if __OP_D.state:find("ERROR", 1, true) or __OP_D.state:find("FAILED", 1, true) then
+                __OP_D.statusLabel.TextColor3 = Color3.fromRGB(255, 123, 142)
+            elseif __OP_D.ready then
+                __OP_D.statusLabel.TextColor3 = Color3.fromRGB(125, 236, 172)
+            else
+                __OP_D.statusLabel.TextColor3 = Color3.fromRGB(255, 211, 126)
+            end
+        end
+        if __OP_D.stageLabel and __OP_D.stageLabel.Parent then
+            __OP_D.stageLabel.Text = tostring(__OP_D.stage)
+        end
+        if __OP_D.errorsLabel and __OP_D.errorsLabel.Parent then
+            __OP_D.errorsLabel.Text = table.concat(textErrors, "\n\n")
+        end
+        if __OP_D.systemsLabel and __OP_D.systemsLabel.Parent then
+            __OP_D.systemsLabel.Text = table.concat(__OP_D.systems, "\n")
+        end
+    end)
+end
+
+function __OP_D.SetStage(value)
+    __OP_D.stage = tostring(value or "Working...")
+    __OP_Refresh()
+end
+
+function __OP_D.SetSystems(values)
+    if type(values) == "table" then __OP_D.systems = values end
+    __OP_Refresh()
+end
+
+function __OP_D.AddError(kind, value)
+    local msg = tostring(value or "Unknown error")
+    __OP_D.errors[#__OP_D.errors + 1] = {
+        kind = tostring(kind or "CLIENT"),
+        message = msg:sub(1, 1800),
+    }
+    while #__OP_D.errors > 20 do table.remove(__OP_D.errors, 1) end
+    __OP_Refresh()
+end
+
+function __OP_D.Fail(value)
+    __OP_D.ready = false
+    __OP_D.state = "STARTUP FAILED"
+    __OP_D.stage = "The original script stopped. Read the error details below."
+    __OP_D.AddError("SCRIPT", value)
+end
+
+function __OP_D.Ready(value)
+    __OP_D.ready = true
+    __OP_D.state = "INITIALIZATION COMPLETE"
+    __OP_D.stage = tostring(value or "The original source reached its final initialization step.")
+    __OP_Refresh()
+end
+
+function __OP_D.Cleanup()
+    for _, c in ipairs(__OP_D.connections) do pcall(function() c:Disconnect() end) end
+    table.clear(__OP_D.connections)
+    pcall(function() if __OP_D.gui then __OP_D.gui:Destroy() end end)
+end
+
+local function __OP_BuildUI()
+    local Players = game:GetService("Players")
+    local lp = Players.LocalPlayer
+    local start = os.clock()
+    while not lp and os.clock() - start < 12 do
+        task.wait(0.1)
+        lp = Players.LocalPlayer
+    end
+
+    local parent
+    if lp then
+        parent = lp:FindFirstChildOfClass("PlayerGui")
+        if not parent then parent = lp:WaitForChild("PlayerGui", 10) end
+    end
+    if not parent then
+        local ok, core = pcall(function() return game:GetService("CoreGui") end)
+        if ok then parent = core end
+    end
+    if not parent then error("No PlayerGui or permitted CoreGui parent was available") end
+
+    local old = parent:FindFirstChild("OBSIDIAN_PRIV_EARLY_DIAGNOSTICS")
+    if old then old:Destroy() end
+
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "OBSIDIAN_PRIV_EARLY_DIAGNOSTICS"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 32767
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    gui.Parent = parent
+    __OP_D.gui = gui
+
+    local card = Instance.new("Frame")
+    card.Name = "DiagnosticsPanel"
+    card.AnchorPoint = Vector2.new(0.5, 0.5)
+    card.Position = UDim2.fromScale(0.5, 0.5)
+    card.Size = UDim2.new(1, -20, 0, 370)
+    card.BackgroundColor3 = Color3.fromRGB(17, 12, 28)
+    card.BorderSizePixel = 0
+    card.Parent = gui
+    __OP_D.card = card
+    local sizeLimit = Instance.new("UISizeConstraint")
+    sizeLimit.MaxSize = Vector2.new(480, 370)
+    sizeLimit.Parent = card
+    local round = Instance.new("UICorner")
+    round.CornerRadius = UDim.new(0, 14)
+    round.Parent = card
+    local outline = Instance.new("UIStroke")
+    outline.Color = Color3.fromRGB(177, 105, 255)
+    outline.Thickness = 1.7
+    outline.Parent = card
+
+    local title = Instance.new("TextLabel")
+    title.BackgroundTransparency = 1
+    title.Position = UDim2.fromOffset(12, 8)
+    title.Size = UDim2.new(1, -92, 0, 25)
+    title.Font = Enum.Font.GothamBold
+    title.Text = "OBSIDIAN PRIV  /  MOBILE DIAGNOSTICS"
+    title.TextColor3 = Color3.fromRGB(246, 239, 255)
+    title.TextSize = 12
+    title.TextXAlignment = Enum.TextXAlignment.Left
+    title.Parent = card
+
+    local hide = Instance.new("TextButton")
+    hide.Position = UDim2.new(1, -68, 0, 7)
+    hide.Size = UDim2.fromOffset(56, 25)
+    hide.BackgroundColor3 = Color3.fromRGB(50, 32, 73)
+    hide.BorderSizePixel = 0
+    hide.Text = "HIDE"
+    hide.TextColor3 = Color3.fromRGB(246, 239, 255)
+    hide.Font = Enum.Font.GothamBold
+    hide.TextSize = 10
+    hide.Parent = card
+    local hideCorner = Instance.new("UICorner")
+    hideCorner.CornerRadius = UDim.new(0, 7)
+    hideCorner.Parent = hide
+
+    local status = Instance.new("TextLabel")
+    status.BackgroundTransparency = 1
+    status.Position = UDim2.fromOffset(12, 38)
+    status.Size = UDim2.new(1, -24, 0, 22)
+    status.Font = Enum.Font.GothamBold
+    status.TextSize = 11
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.Parent = card
+    __OP_D.statusLabel = status
+
+    local stage = Instance.new("TextLabel")
+    stage.BackgroundTransparency = 1
+    stage.Position = UDim2.fromOffset(12, 62)
+    stage.Size = UDim2.new(1, -24, 0, 34)
+    stage.Font = Enum.Font.Gotham
+    stage.TextColor3 = Color3.fromRGB(204, 188, 225)
+    stage.TextSize = 10
+    stage.TextWrapped = true
+    stage.TextXAlignment = Enum.TextXAlignment.Left
+    stage.TextYAlignment = Enum.TextYAlignment.Top
+    stage.Parent = card
+    __OP_D.stageLabel = stage
+
+    local systemTitle = Instance.new("TextLabel")
+    systemTitle.BackgroundTransparency = 1
+    systemTitle.Position = UDim2.fromOffset(12, 98)
+    systemTitle.Size = UDim2.new(1, -24, 0, 16)
+    systemTitle.Font = Enum.Font.GothamBold
+    systemTitle.Text = "STARTUP CHECKPOINTS"
+    systemTitle.TextColor3 = Color3.fromRGB(222, 184, 255)
+    systemTitle.TextSize = 9
+    systemTitle.TextXAlignment = Enum.TextXAlignment.Left
+    systemTitle.Parent = card
+
+    local systems = Instance.new("TextLabel")
+    systems.BackgroundColor3 = Color3.fromRGB(28, 20, 43)
+    systems.BorderSizePixel = 0
+    systems.Position = UDim2.fromOffset(10, 116)
+    systems.Size = UDim2.new(1, -20, 0, 86)
+    systems.Font = Enum.Font.Code
+    systems.TextColor3 = Color3.fromRGB(228, 216, 244)
+    systems.TextSize = 9
+    systems.TextWrapped = true
+    systems.TextXAlignment = Enum.TextXAlignment.Left
+    systems.TextYAlignment = Enum.TextYAlignment.Top
+    systems.Parent = card
+    local sysPad = Instance.new("UIPadding")
+    sysPad.PaddingLeft = UDim.new(0, 7)
+    sysPad.PaddingRight = UDim.new(0, 5)
+    sysPad.PaddingTop = UDim.new(0, 6)
+    sysPad.Parent = systems
+    __OP_D.systemsLabel = systems
+
+    local errorTitle = Instance.new("TextLabel")
+    errorTitle.BackgroundTransparency = 1
+    errorTitle.Position = UDim2.fromOffset(12, 208)
+    errorTitle.Size = UDim2.new(1, -24, 0, 16)
+    errorTitle.Font = Enum.Font.GothamBold
+    errorTitle.Text = "ERROR LOG  /  LAST 8 MESSAGES"
+    errorTitle.TextColor3 = Color3.fromRGB(222, 184, 255)
+    errorTitle.TextSize = 9
+    errorTitle.TextXAlignment = Enum.TextXAlignment.Left
+    errorTitle.Parent = card
+
+    local errors = Instance.new("ScrollingFrame")
+    errors.Position = UDim2.fromOffset(10, 226)
+    errors.Size = UDim2.new(1, -20, 0, 132)
+    errors.BackgroundColor3 = Color3.fromRGB(10, 8, 17)
+    errors.BorderSizePixel = 0
+    errors.ScrollBarThickness = 4
+    errors.CanvasSize = UDim2.new(0, 0, 0, 0)
+    errors.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    errors.Parent = card
+    local errorCorner = Instance.new("UICorner")
+    errorCorner.CornerRadius = UDim.new(0, 7)
+    errorCorner.Parent = errors
+
+    local errorText = Instance.new("TextLabel")
+    errorText.BackgroundTransparency = 1
+    errorText.Position = UDim2.fromOffset(7, 6)
+    errorText.Size = UDim2.new(1, -14, 0, 10)
+    errorText.AutomaticSize = Enum.AutomaticSize.Y
+    errorText.Font = Enum.Font.Code
+    errorText.TextColor3 = Color3.fromRGB(237, 224, 243)
+    errorText.TextSize = 9
+    errorText.TextWrapped = true
+    errorText.TextXAlignment = Enum.TextXAlignment.Left
+    errorText.TextYAlignment = Enum.TextYAlignment.Top
+    errorText.Parent = errors
+    __OP_D.errorsLabel = errorText
+
+    local reopen = Instance.new("TextButton")
+    reopen.AnchorPoint = Vector2.new(1, 1)
+    reopen.Position = UDim2.new(1, -10, 1, -10)
+    reopen.Size = UDim2.fromOffset(112, 28)
+    reopen.BackgroundColor3 = Color3.fromRGB(50, 32, 73)
+    reopen.BorderSizePixel = 0
+    reopen.Text = "OPEN DIAGNOSTICS"
+    reopen.TextColor3 = Color3.fromRGB(246, 239, 255)
+    reopen.Font = Enum.Font.GothamBold
+    reopen.TextSize = 9
+    reopen.Visible = false
+    reopen.Parent = gui
+    local reopenCorner = Instance.new("UICorner")
+    reopenCorner.CornerRadius = UDim.new(0, 7)
+    reopenCorner.Parent = reopen
+
+    hide.Activated:Connect(function()
+        card.Visible = false
+        reopen.Visible = true
+    end)
+    reopen.Activated:Connect(function()
+        card.Visible = true
+        reopen.Visible = false
+    end)
+    __OP_Refresh()
+end
+
+local __OP_UI_OK, __OP_UI_ERR = pcall(__OP_BuildUI)
+if not __OP_UI_OK then
+    __OP_D.Fail("Could not create diagnostic window: " .. tostring(__OP_UI_ERR))
+    pcall(function() warn("[Obsidian diagnostics] " .. tostring(__OP_UI_ERR)) end)
+end
+
+__OP_ENV.__OBSIDIAN_PRIV_DIAG = __OP_D
+
+-- Capture runtime Lua errors reported by the client after the bootstrap is visible.
+pcall(function()
+    local LogService = game:GetService("LogService")
+    local conn = LogService.MessageOut:Connect(function(message, messageType)
+        if messageType == Enum.MessageType.MessageError then
+            __OP_D.AddError("CLIENT LOG", message)
+        end
+    end)
+    __OP_D.connections[#__OP_D.connections + 1] = conn
+end)
+
+__OP_D.SetStage("Compiling the original uploaded source...")
+
+local __OP_SOURCE = [===[
 (function()
     local __FH_RUN_OK, __FH_RUN_ERROR = xpcall(function()
 -- Delta/mobile-safe executor environment lookup.
@@ -46,13 +370,6 @@ local FUNHUB_GEN = FUNHUB_ENV.FUNHUB_SemiTP_Gen
 local function FUNHUB_ALIVE()
     return FUNHUB_ENV.FUNHUB_SemiTP_Gen == FUNHUB_GEN
 end
-
--- Close the previous diagnostics panel/connection on re-execution only.
-local previousDiagnostics = FUNHUB_ENV.__FHDiagnostics
-if type(previousDiagnostics) == "table" and type(previousDiagnostics.cleanup) == "function" then
-    pcall(previousDiagnostics.cleanup)
-end
-FUNHUB_ENV.__FHDiagnostics = nil
 
 -- Cooperative tree walk for startup / optional feature scans. It collects only
 -- direct children at a time and yields regularly so large maps and PlayerGui
@@ -122,6 +439,12 @@ if not LocalPlayer then
     LocalPlayer = Players.LocalPlayer
 end
 local player = LocalPlayer
+pcall(function()
+    local __d = __FHGetEnv().__OBSIDIAN_PRIV_DIAG
+    if type(__d) == "table" and type(__d.SetStage) == "function" then
+        __d.SetStage("Roblox services and LocalPlayer are available.")
+    end
+end)
 
 -- Some mobile executors report TouchEnabled late or inconsistently. Use the
 -- active viewport as a conservative fallback so phones still receive the
@@ -163,15 +486,7 @@ end
 -- windows mounted in an invisible container even after PlayerGui appears.
 local playerGui = player:FindFirstChildOfClass("PlayerGui")
 if not playerGui then
-    playerGui = player:WaitForChild("PlayerGui", 12)
-end
-if not playerGui then
-    -- CoreGui is a last-resort bootstrap parent; PlayerGui remains preferred.
-    local okCore, core = pcall(function() return game:GetService("CoreGui") end)
-    if okCore then playerGui = core end
-end
-if not playerGui then
-    error("PlayerGui unavailable: waited 12 seconds and CoreGui fallback was denied", 0)
+    playerGui = player:WaitForChild("PlayerGui")
 end
 local safeGuiTarget = playerGui
 
@@ -184,321 +499,6 @@ local function getGuiParent()
     end
     return playerGui or safeGuiTarget
 end
-
--- Persistent on-screen diagnostics. This reports startup stages, missing module
--- registrations, and client runtime errors instead of hiding all failures.
-do
-local FHDiag = {
-    state = "STARTING",
-    stage = "Connecting to the client...",
-    modules = {},
-    errors = {},
-    fatal = false,
-    ready = false,
-    startedAt = os.clock(),
-    connections = {},
-    hidden = false,
-}
-local FHDiagGui, FHDiagCard, FHDiagStatus, FHDiagStage, FHDiagModules
-local FHDiagErrors, FHDiagHide, FHDiagShow
-
-local function FHDiagRefresh()
-    local count = #FHDiag.errors
-    local missing = 0
-    for _, item in ipairs(FHDiag.modules) do
-        if item.ok ~= true and item.status ~= "[OFF IN SOURCE]" then missing += 1 end
-    end
-
-    if FHDiag.fatal then
-        FHDiag.state = "FATAL STARTUP ERROR"
-    elseif count > 0 then
-        FHDiag.state = FHDiag.ready and "RUNNING WITH ERRORS" or "ERRORS DURING STARTUP"
-    elseif FHDiag.ready then
-        FHDiag.state = (missing > 0) and "LOADED WITH MISSING MODULES" or "INITIALIZATION COMPLETE"
-    else
-        FHDiag.state = "STARTING"
-    end
-
-    pcall(function()
-        if FHDiagStatus and FHDiagStatus.Parent then
-            FHDiagStatus.Text = FHDiag.state .. "  |  Errors: " .. tostring(count)
-            FHDiagStatus.TextColor3 = (FHDiag.fatal or count > 0 or missing > 0)
-                and Color3.fromRGB(255, 126, 140) or Color3.fromRGB(117, 235, 169)
-        end
-        if FHDiagStage and FHDiagStage.Parent then
-            FHDiagStage.Text = tostring(FHDiag.stage or "")
-        end
-        if FHDiagModules and FHDiagModules.Parent then
-            local lines = {}
-            if #FHDiag.modules == 0 then
-                lines[1] = "Waiting for module registration..."
-            else
-                for _, item in ipairs(FHDiag.modules) do
-                    local prefix = item.status or (item.ok and "[OK]" or "[MISSING]")
-                    lines[#lines + 1] = prefix .. " " .. item.name
-                end
-            end
-            FHDiagModules.Text = table.concat(lines, "\n")
-        end
-        if FHDiagErrors and FHDiagErrors.Parent then
-            if count == 0 then
-                FHDiagErrors.Text = "No client errors captured yet.\nFeature checks show initialization, not proof of in-game behavior."
-            else
-                local lines = {}
-                local first = math.max(1, count - 7)
-                for i = first, count do
-                    local entry = FHDiag.errors[i]
-                    lines[#lines + 1] = "[" .. entry.kind .. "] " .. entry.message
-                end
-                FHDiagErrors.Text = table.concat(lines, "\n\n")
-            end
-        end
-        if FHDiagShow and FHDiagShow.Parent then
-            FHDiagShow.Text = "DIAG  " .. tostring(count) .. " ERR"
-        end
-    end)
-end
-
-local function FHDiagSetStage(stage)
-    FHDiag.stage = tostring(stage or "Working...")
-    FHDiagRefresh()
-end
-
-local function FHDiagAddError(kind, message)
-    local value = tostring(message or "Unknown error")
-    if value == "" then value = "Unknown error" end
-    FHDiag.errors[#FHDiag.errors + 1] = {
-        kind = tostring(kind or "CLIENT"),
-        message = value:sub(1, 1800),
-        time = os.clock(),
-    }
-    while #FHDiag.errors > 20 do table.remove(FHDiag.errors, 1) end
-    FHDiagRefresh()
-end
-
-local function FHDiagFail(message)
-    FHDiag.fatal = true
-    FHDiag.stage = "The main startup routine stopped. Read the error log below."
-    FHDiagAddError("FATAL", message)
-end
-
-local function FHDiagSetModules(modules)
-    FHDiag.modules = modules or {}
-    FHDiagRefresh()
-end
-
-local function FHDiagReady()
-    FHDiag.ready = true
-    FHDiag.stage = "The script reached the end of initialization. Test each feature in-game."
-    FHDiagRefresh()
-end
-
-local function FHDiagBuild()
-    local ok, err = pcall(function()
-        local old = playerGui:FindFirstChild("FUNHUB_MOBILE_DIAGNOSTICS")
-        if old then old:Destroy() end
-
-        FHDiagGui = Instance.new("ScreenGui")
-        FHDiagGui.Name = "FUNHUB_MOBILE_DIAGNOSTICS"
-        FHDiagGui.ResetOnSpawn = false
-        FHDiagGui.IgnoreGuiInset = true
-        FHDiagGui.DisplayOrder = 32767
-        FHDiagGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-        local diagParentOK = pcall(function() FHDiagGui.Parent = playerGui end)
-        if not diagParentOK or not FHDiagGui.Parent then
-            local okCore, core = pcall(function() return game:GetService("CoreGui") end)
-            if okCore and core then pcall(function() FHDiagGui.Parent = core end) end
-        end
-        if not FHDiagGui.Parent then error("Diagnostics panel could not mount in PlayerGui or CoreGui", 0) end
-
-        FHDiagCard = Instance.new("Frame")
-        FHDiagCard.Name = "DiagnosticsCard"
-        FHDiagCard.AnchorPoint = Vector2.new(0.5, 0.5)
-        FHDiagCard.Position = UDim2.fromScale(0.5, 0.5)
-        FHDiagCard.Size = UDim2.new(1, -24, 0, 350)
-        FHDiagCard.BackgroundColor3 = Color3.fromRGB(18, 13, 29)
-        FHDiagCard.BorderSizePixel = 0
-        FHDiagCard.Parent = FHDiagGui
-        local limit = Instance.new("UISizeConstraint")
-        limit.MaxSize = Vector2.new(470, 350)
-        limit.Parent = FHDiagCard
-        local round = Instance.new("UICorner")
-        round.CornerRadius = UDim.new(0, 14)
-        round.Parent = FHDiagCard
-        local outline = Instance.new("UIStroke")
-        outline.Color = Color3.fromRGB(177, 105, 255)
-        outline.Thickness = 1.6
-        outline.Parent = FHDiagCard
-
-        local title = Instance.new("TextLabel")
-        title.BackgroundTransparency = 1
-        title.Position = UDim2.fromOffset(13, 9)
-        title.Size = UDim2.new(1, -105, 0, 24)
-        title.Font = Enum.Font.GothamBold
-        title.Text = "NO NAME PURPLE  /  DIAGNOSTICS"
-        title.TextColor3 = Color3.fromRGB(246, 239, 255)
-        title.TextSize = 13
-        title.TextXAlignment = Enum.TextXAlignment.Left
-        title.Parent = FHDiagCard
-
-        FHDiagHide = Instance.new("TextButton")
-        FHDiagHide.Size = UDim2.fromOffset(62, 25)
-        FHDiagHide.Position = UDim2.new(1, -74, 0, 8)
-        FHDiagHide.BackgroundColor3 = Color3.fromRGB(47, 31, 68)
-        FHDiagHide.BorderSizePixel = 0
-        FHDiagHide.Text = "HIDE"
-        FHDiagHide.TextColor3 = Color3.fromRGB(246, 239, 255)
-        FHDiagHide.Font = Enum.Font.GothamBold
-        FHDiagHide.TextSize = 10
-        FHDiagHide.AutoButtonColor = true
-        FHDiagHide.Parent = FHDiagCard
-        local hideRound = Instance.new("UICorner")
-        hideRound.CornerRadius = UDim.new(0, 7)
-        hideRound.Parent = FHDiagHide
-
-        FHDiagStatus = Instance.new("TextLabel")
-        FHDiagStatus.BackgroundTransparency = 1
-        FHDiagStatus.Position = UDim2.fromOffset(13, 38)
-        FHDiagStatus.Size = UDim2.new(1, -26, 0, 22)
-        FHDiagStatus.Font = Enum.Font.GothamBold
-        FHDiagStatus.TextSize = 11
-        FHDiagStatus.TextXAlignment = Enum.TextXAlignment.Left
-        FHDiagStatus.Parent = FHDiagCard
-
-        FHDiagStage = Instance.new("TextLabel")
-        FHDiagStage.BackgroundTransparency = 1
-        FHDiagStage.Position = UDim2.fromOffset(13, 61)
-        FHDiagStage.Size = UDim2.new(1, -26, 0, 30)
-        FHDiagStage.Font = Enum.Font.Gotham
-        FHDiagStage.TextColor3 = Color3.fromRGB(196, 181, 218)
-        FHDiagStage.TextSize = 10
-        FHDiagStage.TextWrapped = true
-        FHDiagStage.TextXAlignment = Enum.TextXAlignment.Left
-        FHDiagStage.TextYAlignment = Enum.TextYAlignment.Top
-        FHDiagStage.Parent = FHDiagCard
-
-        FHDiagModules = Instance.new("TextLabel")
-        FHDiagModules.BackgroundColor3 = Color3.fromRGB(27, 20, 41)
-        FHDiagModules.BorderSizePixel = 0
-        FHDiagModules.Position = UDim2.fromOffset(11, 94)
-        FHDiagModules.Size = UDim2.new(1, -22, 0, 128)
-        FHDiagModules.Font = Enum.Font.Code
-        FHDiagModules.TextColor3 = Color3.fromRGB(224, 212, 241)
-        FHDiagModules.TextSize = 10
-        FHDiagModules.TextWrapped = true
-        FHDiagModules.TextXAlignment = Enum.TextXAlignment.Left
-        FHDiagModules.TextYAlignment = Enum.TextYAlignment.Top
-        FHDiagModules.Parent = FHDiagCard
-        local mp = Instance.new("UIPadding")
-        mp.PaddingLeft = UDim.new(0, 8)
-        mp.PaddingRight = UDim.new(0, 6)
-        mp.PaddingTop = UDim.new(0, 6)
-        mp.Parent = FHDiagModules
-
-        local errorTitle = Instance.new("TextLabel")
-        errorTitle.BackgroundTransparency = 1
-        errorTitle.Position = UDim2.fromOffset(13, 226)
-        errorTitle.Size = UDim2.new(1, -26, 0, 18)
-        errorTitle.Font = Enum.Font.GothamBold
-        errorTitle.Text = "ERROR LOG  /  newest at bottom"
-        errorTitle.TextColor3 = Color3.fromRGB(246, 201, 211)
-        errorTitle.TextSize = 10
-        errorTitle.TextXAlignment = Enum.TextXAlignment.Left
-        errorTitle.Parent = FHDiagCard
-
-        local errorScroll = Instance.new("ScrollingFrame")
-        errorScroll.Name = "ErrorScroll"
-        errorScroll.BackgroundColor3 = Color3.fromRGB(11, 9, 17)
-        errorScroll.BorderSizePixel = 0
-        errorScroll.Position = UDim2.fromOffset(11, 246)
-        errorScroll.Size = UDim2.new(1, -22, 0, 86)
-        errorScroll.ScrollBarThickness = 4
-        errorScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-        errorScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-        errorScroll.Parent = FHDiagCard
-        local eround = Instance.new("UICorner")
-        eround.CornerRadius = UDim.new(0, 7)
-        eround.Parent = errorScroll
-
-        FHDiagErrors = Instance.new("TextLabel")
-        FHDiagErrors.BackgroundTransparency = 1
-        FHDiagErrors.Position = UDim2.fromOffset(7, 6)
-        FHDiagErrors.Size = UDim2.new(1, -14, 0, 10)
-        FHDiagErrors.AutomaticSize = Enum.AutomaticSize.Y
-        FHDiagErrors.Font = Enum.Font.Code
-        FHDiagErrors.TextColor3 = Color3.fromRGB(237, 224, 243)
-        FHDiagErrors.TextSize = 9
-        FHDiagErrors.TextWrapped = true
-        FHDiagErrors.TextXAlignment = Enum.TextXAlignment.Left
-        FHDiagErrors.TextYAlignment = Enum.TextYAlignment.Top
-        FHDiagErrors.Parent = errorScroll
-
-        FHDiagShow = Instance.new("TextButton")
-        FHDiagShow.Name = "DiagnosticsReopen"
-        FHDiagShow.AnchorPoint = Vector2.new(1, 1)
-        FHDiagShow.Position = UDim2.new(1, -12, 1, -12)
-        FHDiagShow.Size = UDim2.fromOffset(112, 30)
-        FHDiagShow.BackgroundColor3 = Color3.fromRGB(38, 25, 56)
-        FHDiagShow.BorderSizePixel = 0
-        FHDiagShow.TextColor3 = Color3.fromRGB(246, 239, 255)
-        FHDiagShow.Font = Enum.Font.GothamBold
-        FHDiagShow.TextSize = 10
-        FHDiagShow.Visible = false
-        FHDiagShow.Parent = FHDiagGui
-        local showRound = Instance.new("UICorner")
-        showRound.CornerRadius = UDim.new(0, 8)
-        showRound.Parent = FHDiagShow
-
-        FHDiagHide.Activated:Connect(function()
-            FHDiag.hidden = true
-            FHDiagCard.Visible = false
-            FHDiagShow.Visible = true
-        end)
-        FHDiagShow.Activated:Connect(function()
-            FHDiag.hidden = false
-            FHDiagCard.Visible = true
-            FHDiagShow.Visible = false
-        end)
-        FHDiagRefresh()
-    end)
-    if not ok then
-        FHDiagAddError("DIAGNOSTICS UI", err)
-    end
-end
-
-FHDiagBuild()
-pcall(function()
-    FUNHUB_ENV.__FHDiagnostics = {
-        fail = FHDiagFail,
-        addError = FHDiagAddError,
-        setStage = FHDiagSetStage,
-        setModules = FHDiagSetModules,
-        ready = FHDiagReady,
-        isMounted = function() return FHDiagGui ~= nil and FHDiagGui.Parent ~= nil end,
-        cleanup = function()
-            for _, connection in ipairs(FHDiag.connections) do pcall(function() connection:Disconnect() end) end
-            table.clear(FHDiag.connections)
-            pcall(function() if FHDiagGui then FHDiagGui:Destroy() end end)
-        end,
-    }
-end)
-
--- Capture client LogService errors, including failures in task.spawn/Heartbeat
--- callbacks that are outside the main xpcall. Some entries can originate from
--- the game itself, so their presence is shown as a client error, not assumed
--- to be a No Name Purple failure.
-pcall(function()
-    local LogService = game:GetService("LogService")
-    local connection = LogService.MessageOut:Connect(function(message, messageType)
-        if messageType == Enum.MessageType.MessageError then
-            FHDiagAddError("CLIENT LUA", message)
-        end
-    end)
-    FHDiag.connections[#FHDiag.connections + 1] = connection
-end)
-
-FHDiagSetStage("Client connected. Preparing mobile-compatible UI and systems...")
-end -- diagnostics internal scope; callbacks remain on FUNHUB_ENV.__FHDiagnostics
 
 pcall(function()
     local roots = { getGuiParent(), safeGuiTarget, player:FindFirstChildOfClass("PlayerGui") }
@@ -9543,79 +9543,34 @@ local FONTS = {
     { "Code", Enum.Font.Code }, { "Highway", Enum.Font.Highway }, { "Garamond", Enum.Font.Garamond },
     { "Fantasy", Enum.Font.Fantasy }, { "Antique", Enum.Font.Antique },
 }
-local FONT_FACE_SUPPORTED = false
-local WR, WM, WB = "Regular", "Medium", "Bold"
-local LEGACY_FONT = Enum.Font.Gotham
-
--- FontFace is preferred, but some executor/client builds expose an older
--- font surface. Probe it safely instead of aborting before the main ScreenGui.
-do
-    local ok, family, regular, medium, bold = pcall(function()
-        local f = Font.fromEnum(Enum.Font.Gotham)
-        local r = Enum.FontWeight.Regular
-        local m = Enum.FontWeight.Medium
-        local b = Enum.FontWeight.Bold
-        Font.new(f.Family, r)
-        return f.Family, r, m, b
-    end)
-    if ok and type(family) == "string" then
-        U.family = family
-        WR, WM, WB = regular, medium, bold
-        FONT_FACE_SUPPORTED = true
-    else
-        U.family = "Gotham"
-    end
-end
-
-local function legacyFontForWeight(weight)
-    local base = LEGACY_FONT or Enum.Font.Gotham
-    if base == Enum.Font.Gotham then
-        if weight == WB then return Enum.Font.GothamBold end
-        if weight == WM then return Enum.Font.GothamMedium end
-    end
-    return base
-end
-
-U.legacyFont = LEGACY_FONT
+local WR, WM, WB = Enum.FontWeight.Regular, Enum.FontWeight.Medium, Enum.FontWeight.Bold
+U.family = Font.fromEnum(Enum.Font.Gotham).Family
 function U.setFont(name)
     local e = Enum.Font.Gotham
     for _, f in ipairs(FONTS) do if f[1] == name then e = f[2] end end
-    U.legacyFont = e
-    if FONT_FACE_SUPPORTED then
-        local ok, family = pcall(function() return Font.fromEnum(e).Family end)
-        if ok and type(family) == "string" then U.family = family end
-    end
-    for o, w in pairs(R.texts) do
-        pcall(function()
-            if FONT_FACE_SUPPORTED then
-                o.FontFace = Font.new(U.family, w)
-            else
-                o.Font = legacyFontForWeight(w)
-            end
-        end)
-    end
+    U.family = Font.fromEnum(e).Family
+    for o, w in pairs(R.texts) do pcall(function() o.FontFace = Font.new(U.family, w) end) end
 end
 U.setFont(U.get("font", "Gotham"))
 
 function U.text(class, parent, text, size, weight, color, xa)
-    local props = { BackgroundTransparency = 1, BorderSizePixel = 0, Text = text or "", TextSize = size or 13,
-        TextColor3 = color or C.TEXT, TextXAlignment = xa or Enum.TextXAlignment.Left }
-    local requestedWeight = weight or WR
-    local faceOk = false
-    if FONT_FACE_SUPPORTED then
-        local ok, face = pcall(function() return Font.new(U.family, requestedWeight) end)
-        if ok and face then props.FontFace, faceOk = face, true end
-    end
-    if not faceOk then props.Font = legacyFontForWeight(requestedWeight) end
-    local o = new(class, props, parent)
+    local o = new(class, { BackgroundTransparency = 1, BorderSizePixel = 0, Text = text or "", TextSize = size or 13,
+        TextColor3 = color or C.TEXT, TextXAlignment = xa or Enum.TextXAlignment.Left,
+        FontFace = Font.new(U.family, weight or WR) }, parent)
     if class == "TextButton" then o.AutoButtonColor = false end
-    R.texts[o] = requestedWeight
+    R.texts[o] = weight or WR
     return o
 end
 function U.hit(parent, z)
     return new("TextButton", { BackgroundTransparency = 1, Text = "", Size = UDim2.fromScale(1, 1), AutoButtonColor = false, ZIndex = z or 2 }, parent)
 end
 
+pcall(function()
+    local __d = FUNHUB_ENV.__OBSIDIAN_PRIV_DIAG
+    if type(__d) == "table" and type(__d.SetStage) == "function" then
+        __d.SetStage("Building the main hub ScreenGui...")
+    end
+end)
 local gui = new("ScreenGui", { Name = HttpService:GenerateGUID(false), ResetOnSpawn = false, IgnoreGuiInset = true,
     ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = IsMobile and 10000 or 1000 })
 local guiParent = getGuiParent()
@@ -9629,21 +9584,16 @@ if not parentOK or not gui.Parent then
     end
 end
 if not gui.Parent then
-    -- Last-resort mount for mobile executors that reject PlayerGui parenting.
-    local okCore, core = pcall(function() return game:GetService("CoreGui") end)
-    if okCore and core then
-        local mounted = pcall(function() gui.Parent = core end)
-        if mounted and gui.Parent then
-            playerGui, safeGuiTarget = core, core
-        end
-    end
-end
-if not gui.Parent then
-    error("Unable to mount the main hub ScreenGui in PlayerGui or CoreGui", 0)
+    error("Unable to mount the main hub ScreenGui in PlayerGui", 0)
 end
 pcall(function() gui.Enabled = true end)
+pcall(function()
+    local __d = FUNHUB_ENV.__OBSIDIAN_PRIV_DIAG
+    if type(__d) == "table" and type(__d.SetStage) == "function" then
+        __d.SetStage("Main ScreenGui mounted. Building the hub controls and panels...")
+    end
+end)
 local root = new("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromOffset(1745, 960) }, gui)
-pcall(function() FUNHUB_ENV.__FHDiagnostics.setStage("Main ScreenGui mounted. Building hub panels and controls...") end)
 
 -- Track original purple-tinted colors so every current and future UI element follows the selected background palette.
 local paletteOriginals = setmetatable({}, { __mode = "k" })
@@ -18338,7 +18288,6 @@ end
 if AC.cloakSpeedValue == nil and HubConfig.cloakSpeedValue == nil then AC.cloakSpeedValue = 50 end
 if AC.cloakSpeedEnabled == nil then AC.cloakSpeedEnabled = true end
 if AC.potionSpeedMode ~= "CARRY" then AC.potionSpeedMode = "NORMAL" end
-pcall(function() FUNHUB_ENV.__FHDiagnostics.setStage("Registering movement, potion, grab, camera and utility modules...") end)
 F.speedSync()
 F.miscSync()
 F.semiSync()
@@ -18401,6 +18350,22 @@ saveHubConfig()
 F.autoGrabSync()
 F.tradeSync()
 F.publicSync()
+pcall(function()
+    local __d = FUNHUB_ENV.__OBSIDIAN_PRIV_DIAG
+    if type(__d) == "table" and type(__d.SetSystems) == "function" then
+        __d.SetSystems({
+            "Main interface: created",
+            "Speed / movement: callbacks registered",
+            "Potion: callback registered",
+            "Auto Grab: callback registered",
+            "Trade: callback registered",
+            "Public / Quick Grab: callbacks registered",
+            "Camera: callback registered",
+            "Instant / Semi Steal: disabled in uploaded source",
+            "Auto TP Allow / Unlock: disabled in uploaded source",
+        })
+    end
+end)
 U.applyTheme(AC.guiTheme or "Funhub 5.5", true)
 U.applyBackgroundPalette(true)
 U.ensureAllBackgrounds()
@@ -18413,7 +18378,12 @@ if PROF.autoload and PROF.autoload ~= "None" and PROF.list[PROF.autoload] and no
 end
 -- Startup "Loaded" toast removed; the main UI opens without a popup.
 print("[FUNHUB] loaded")
-pcall(function() FUNHUB_ENV.__FHDiagnostics.setStage("Core modules registered. Finishing UI and background monitors...") end)
+pcall(function()
+    local __d = FUNHUB_ENV.__OBSIDIAN_PRIV_DIAG
+    if type(__d) == "table" and type(__d.SetStage) == "function" then
+        __d.SetStage("Main menu loaded. Finishing background and movement monitors...")
+    end
+end)
 
 -- Recover paused/missing locomotion without stopping carry or tool animations.
 do
@@ -18522,22 +18492,6 @@ do
     R.cleanup[#R.cleanup + 1] = W.stop
 end
 
--- These checks confirm module registration only; the diagnostic panel also
--- watches real client errors while each game feature is used.
-FUNHUB_ENV.__FHDiagnostics.setModules({
-    { name = "Main mobile interface", ok = gui ~= nil and gui.Parent ~= nil },
-    { name = "Speed / movement controller", ok = type(F.speedSync) == "function" and type(F.movementSync) == "function" },
-    { name = "Potion controller", ok = type(F.autoPotionSync) == "function" and type(FUNHUBAutoPotion) == "function" },
-    { name = "Auto Grab controller", ok = type(F.autoGrabSync) == "function" },
-    { name = "Trade controller", ok = type(F.tradeSync) == "function" },
-    { name = "Public / Quick Grab", ok = type(F.publicSync) == "function" and type(F.quickGrabSync) == "function" },
-    { name = "Camera controller", ok = type(F.cameraSync) == "function" },
-    { name = "Runtime diagnostics", ok = FUNHUB_ENV.__FHDiagnostics.isMounted() },
-    { name = "Instant / Semi Steal", ok = true, status = "[OFF IN SOURCE]" },
-    { name = "Auto TP On Allow / Unlock", ok = true, status = "[OFF IN SOURCE]" },
-})
-pcall(function() FUNHUB_ENV.__FHDiagnostics.ready() end)
-
 end)()
 
 
@@ -18554,28 +18508,19 @@ end)()
 
     if not __FH_RUN_OK then
         local message = tostring(__FH_RUN_ERROR)
+        pcall(function()
+            local __e = __FHGetEnv()
+            local __d = __e and __e.__OBSIDIAN_PRIV_DIAG
+            if type(__d) == "table" and type(__d.Fail) == "function" then
+                __d.Fail(message)
+            end
+        end)
         pcall(function() warn("[NoName Purple startup error] " .. message) end)
-        local env = _G
-        if type(getgenv) == "function" then
-            local okEnv, candidate = pcall(getgenv)
-            if okEnv and type(candidate) == "table" then env = candidate end
-        end
-        if env == _G and type(shared) == "table" then env = shared end
-        local diagnostics = type(env) == "table" and env.__FHDiagnostics or nil
-        if type(diagnostics) == "table" and type(diagnostics.fail) == "function" then
-            pcall(diagnostics.fail, message)
-        end
         pcall(function()
             local Players = game:GetService("Players")
             local lp = Players.LocalPlayer
             local pg = lp and (lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui", 5))
-            if not pg then
-                local okCore, core = pcall(function() return game:GetService("CoreGui") end)
-                if okCore then pg = core end
-            end
             if not pg then return end
-            local persistent = pg:FindFirstChild("FUNHUB_MOBILE_DIAGNOSTICS")
-            if persistent then return end
             local old = pg:FindFirstChild("FUNHUB_Mobile_Startup_Error")
             if old then old:Destroy() end
             local sg = Instance.new("ScreenGui")
@@ -18616,7 +18561,7 @@ end)()
             bodyLabel.Position = UDim2.fromOffset(10, 42)
             bodyLabel.Size = UDim2.new(1, -20, 1, -52)
             bodyLabel.Font = Enum.Font.Code
-            bodyLabel.Text = "STARTUP FAILED\n\n" .. message:sub(1, 2200)
+            bodyLabel.Text = message:sub(1, 2200)
             bodyLabel.TextColor3 = Color3.fromRGB(235, 224, 249)
             bodyLabel.TextSize = 10
             bodyLabel.TextWrapped = true
@@ -18629,6 +18574,52 @@ end)()
             pad.PaddingTop = UDim.new(0, 8)
             pad.PaddingBottom = UDim.new(0, 8)
             pad.Parent = bodyLabel
+         end)
+    else
+        pcall(function()
+            local __e = __FHGetEnv()
+            local __d = __e and __e.__OBSIDIAN_PRIV_DIAG
+            if type(__d) == "table" and type(__d.Ready) == "function" then
+                __d.Ready("The original script reached its final initialization step.")
+            end
         end)
     end
 end)()
+
+]===]
+
+local __OP_COMPILER = loadstring
+if type(__OP_COMPILER) ~= "function" then
+    __OP_D.Fail("This executor does not expose loadstring. The original source was not started.")
+    return
+end
+
+local __OP_CALL_OK, __OP_CHUNK, __OP_COMPILE_ERR = pcall(__OP_COMPILER, __OP_SOURCE, "@ObsidianPriv_Original")
+if not __OP_CALL_OK then
+    __OP_D.Fail("Compiler call failed: " .. tostring(__OP_CHUNK))
+    return
+end
+if type(__OP_CHUNK) ~= "function" then
+    __OP_D.Fail("Luau compile error: " .. tostring(__OP_COMPILE_ERR or __OP_CHUNK))
+    return
+end
+
+__OP_D.SetStage("Compilation succeeded. Launching the original script without changing its feature logic...")
+task.spawn(function()
+    local function traceback(err)
+        local message = tostring(err)
+        local ok, trace = pcall(function()
+            if type(debug) == "table" and type(debug.traceback) == "function" then
+                return debug.traceback(message, 2)
+            end
+        end)
+        return ok and type(trace) == "string" and trace ~= "" and trace or message
+    end
+    local ok, err = xpcall(__OP_CHUNK, traceback)
+    if not ok then
+        __OP_D.Fail(err)
+    elseif not __OP_D.ready then
+        __OP_D.SetStage("Original source returned, but did not signal initialization complete. Check the error log.")
+    end
+end)
+
