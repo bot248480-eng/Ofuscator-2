@@ -3767,12 +3767,9 @@ do
         end
 
         local function lockOff()
-            local motion = FUNHUBFx.motion
             return _G.FUNHUB_SemiTP_ResetBusy == true
                 or _G.FUNHUB_SemiTP_Busy == true
                 or isFlyingCarpetActive()
-                -- Do not let the ragdoll guard compete with the tiered Delivery actuator.
-                or (IsMobile and motion and motion.mode == "Delivery")
         end
 
         local function hitNow()
@@ -4189,12 +4186,11 @@ do
             return true
         end
         local motion = FUNHUBFx.motion
-        -- The shared movement owner intentionally writes AssemblyLinearVelocity
-        -- for these modes. Do not let Anti Knockback mistake the selected Potion
-        -- speed (or the Delivery tier change) for an incoming hit impulse.
-        if motion and (motion.mode == "Delivery" or motion.mode == "PotionNormal"
-            or motion.mode == "PotionCarry" or motion.mode == "PotionCloak"
-            or motion.mode == "Carpet") then return true end
+        -- Potion / Carpet profiles intentionally own horizontal physics. Anti
+        -- Delivery uses native Humanoid.WalkSpeed, so keep mobile hit protection
+        -- active while its tiered speed is selected.
+        if motion and (motion.mode == "PotionNormal" or motion.mode == "PotionCarry"
+            or motion.mode == "PotionCloak" or motion.mode == "Carpet") then return true end
         -- On desktop retain the original conservative exclusions. On mobile,
         -- still protect normal carrying from hit impulses unless Delivery is active.
         if not IsMobile and (LP:GetAttribute("Stealing") == true or isStealBoostLive()) then
@@ -7754,6 +7750,8 @@ do
     local lastMoveDir = Vector3.zero
     FUNHUBFx.motion = S
     S.deliveryStatus = "OFF"
+    S.deliveryActiveSpeed = nil
+    S.deliveryDistanceValue = nil
     -- Anti Delivery Failed: four own-base perimeter tiers.
     -- V1: 4 studs -> 4 speed; 10 -> 12; 15 -> 34; 20 -> 37.
     -- V2: 4 studs -> 6 speed; 10 -> 10; 15 -> 33; 20 -> 35.
@@ -7767,6 +7765,7 @@ do
         S.delivery.plots = nil
         S.delivery.owner = nil
         S.delivery.ownerCheckedAt = 0
+        S.delivery.lastOwnScan = nil
     end
 
     local DELIVERY_TIER_0_DISTANCE, DELIVERY_TIER_1_DISTANCE, DELIVERY_TIER_2_DISTANCE, DELIVERY_TIER_3_DISTANCE = 4, 10, 15, 20
@@ -7791,7 +7790,8 @@ do
         if not plots then return end
 
         local function consider(object)
-            if object.Name == "DeliveryHitbox" and (object:IsA("BasePart") or object:IsA("Model") or object:IsA("Folder")) then
+            if object.Name:lower() == "deliveryhitbox"
+                and (object:IsA("BasePart") or object:IsA("Model") or object:IsA("Folder")) then
                 S.delivery.objects[object] = S.delivery.objects[object] or {}
             end
             invalidateDeliveryAncestors(object, plots)
@@ -7804,7 +7804,7 @@ do
         S.delivery.links[1] = plots.DescendantAdded:Connect(consider)
         S.delivery.links[2] = plots.DescendantRemoving:Connect(remove)
         for _, object in ipairs(plots:GetDescendants()) do
-            if object.Name == "DeliveryHitbox" then consider(object) end
+            if object.Name:lower() == "deliveryhitbox" then consider(object) end
         end
     end
 
@@ -7821,6 +7821,15 @@ do
         local cached = S.delivery.owner
         if cached and cached.Parent and cached:IsDescendantOf(plots) and now - S.delivery.ownerCheckedAt < 0.75 then
             return cached
+        end
+
+        -- Reuse the same own-base resolver as the rest of the hub first. This
+        -- avoids rejecting a valid local plot when mobile UI markers stream late.
+        local preferred = findMyBase()
+        if preferred and preferred.Parent and preferred:IsDescendantOf(plots) then
+            S.delivery.owner = preferred
+            S.delivery.ownerCheckedAt = now
+            return preferred
         end
 
         local marked, named = {}, {}
@@ -7919,21 +7928,59 @@ do
         if not (root and root.Parent and plots and plots.Parent and typeof(position) == "Vector3") then
             return math.huge
         end
-        local owner = resolveDeliveryOwner(plots)
-        if not owner or not owner.Parent or not owner:IsDescendantOf(plots) then return math.huge end
 
-        -- Re-check direct descendants once per owner refresh. This covers games
-        -- where DeliveryHitbox streams in before the DescendantAdded listener.
-        local direct = owner:FindFirstChild("DeliveryHitbox", true)
-        if direct and not S.delivery.objects[direct] then S.delivery.objects[direct] = {} end
+        -- Resolve the local plot through the same owner lookup used by the rest
+        -- of the hub, then force one local rescan if the cached hitbox list is
+        -- empty. This handles mobile streaming where the plot existed before
+        -- DeliveryHitbox was replicated to the client.
+        local owner = resolveDeliveryOwner(plots)
+        if not (owner and owner.Parent and owner:IsDescendantOf(plots)) then
+            local fallback = findMyBase()
+            if fallback and fallback.Parent and fallback:IsDescendantOf(plots) then
+                owner = fallback
+                S.delivery.owner = fallback
+                S.delivery.ownerCheckedAt = os.clock()
+            end
+        end
+        if not (owner and owner.Parent and owner:IsDescendantOf(plots)) then return math.huge end
+
+        local function registerHitboxes()
+            for _, object in ipairs(owner:GetDescendants()) do
+                if object.Name:lower() == "deliveryhitbox"
+                    and (object:IsA("BasePart") or object:IsA("Model") or object:IsA("Folder")) then
+                    S.delivery.objects[object] = S.delivery.objects[object] or {}
+                end
+            end
+        end
+
+        -- Recheck once every 0.75 seconds, as well as when the index is empty.
+        local now = os.clock()
+        if not S.delivery.lastOwnScan or now - S.delivery.lastOwnScan >= 0.75 then
+            S.delivery.lastOwnScan = now
+            registerHitboxes()
+        end
 
         local nearest = math.huge
         for object, entry in pairs(S.delivery.objects) do
-            if not object.Parent or not object:IsDescendantOf(plots) or object.Name ~= "DeliveryHitbox" then
+            if not object.Parent or not object:IsDescendantOf(plots) or object.Name:lower() ~= "deliveryhitbox" then
                 S.delivery.objects[object] = nil
             elseif object:IsDescendantOf(owner) then
                 local distance = deliveryGeometryDistance(object, entry, position)
                 if distance < nearest then nearest = distance end
+            end
+        end
+
+        -- Retry missing streamed hitboxes at a bounded rate. Never scan the
+        -- whole Workspace: that could select an enemy player's delivery zone.
+        if nearest == math.huge and now - (S.delivery.lastOwnScan or 0) >= 0.75 then
+            S.delivery.lastOwnScan = now
+            registerHitboxes()
+            for object, entry in pairs(S.delivery.objects) do
+                if object and object.Parent and object:IsDescendantOf(owner)
+                    and object.Name:lower() == "deliveryhitbox" then
+                    local distance = deliveryGeometryDistance(object, entry, position)
+                    if distance < nearest then nearest = distance end
+                end
             end
         end
         return nearest
@@ -7943,6 +7990,7 @@ do
         local version = math.floor(tonumber(FUNHUBFx.getSetting("antiDeliveryVersion", 1)) or 1)
         version = math.clamp(version, 1, 3)
         if not (root and root.Parent) then
+            S.deliveryActiveSpeed, S.deliveryDistanceValue = nil, nil
             S.deliveryStatus = "WAITING FOR CHARACTER"
             return nil
         end
@@ -7952,47 +8000,53 @@ do
         -- the shared movement controller or any other hub mechanism.
         local distanceOK, currentDistance = pcall(S.deliveryDistance, root, root.Position)
         if not distanceOK or type(currentDistance) ~= "number" then
+            S.deliveryActiveSpeed, S.deliveryDistanceValue = nil, nil
             S.deliveryStatus = "WAITING FOR DELIVERY DATA"
             return nil
         end
         if currentDistance == math.huge then
+            S.deliveryActiveSpeed, S.deliveryDistanceValue = nil, nil
             S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
             return nil
         end
+        S.deliveryDistanceValue = currentDistance
+        S.deliveryActiveSpeed = nil
 
         if version == 2 then
             if currentDistance <= DELIVERY_TIER_0_DISTANCE then
-                S.deliveryStatus = "V2 · SPEED 6"
-                return DELIVERY_V2_TIER_0_SPEED
+                S.deliveryActiveSpeed = DELIVERY_V2_TIER_0_SPEED
             elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
-                S.deliveryStatus = "V2 · SPEED 10"
-                return DELIVERY_V2_TIER_1_SPEED
+                S.deliveryActiveSpeed = DELIVERY_V2_TIER_1_SPEED
             elseif currentDistance <= DELIVERY_TIER_2_DISTANCE then
-                S.deliveryStatus = "V2 · SPEED 33"
-                return DELIVERY_V2_TIER_2_SPEED
+                S.deliveryActiveSpeed = DELIVERY_V2_TIER_2_SPEED
             elseif currentDistance <= DELIVERY_TIER_3_DISTANCE then
-                S.deliveryStatus = "V2 · SPEED 35"
-                return DELIVERY_V2_TIER_3_SPEED
+                S.deliveryActiveSpeed = DELIVERY_V2_TIER_3_SPEED
             end
-            S.deliveryStatus = string.format("V2 READY · %.1f STUDS", currentDistance)
+            if S.deliveryActiveSpeed then
+                S.deliveryStatus = string.format("V2 ACTIVE · %.1f STUDS · SPEED %d", currentDistance, S.deliveryActiveSpeed)
+                return S.deliveryActiveSpeed
+            end
+            S.deliveryStatus = string.format("V2 READY · %.1f STUDS · OVER 20", currentDistance)
             return nil
         end
 
         if version == 3 then
             local direction = typeof(moveDir) == "Vector3" and Vector3.new(moveDir.X, 0, moveDir.Z) or Vector3.zero
             if currentDistance <= 0.15 then
-                S.deliveryStatus = "V3 ACTIVE · SPEED 7"
+                S.deliveryActiveSpeed = 7
+                S.deliveryStatus = string.format("V3 ACTIVE · %.1f STUDS · SPEED 7", currentDistance)
                 return 7
             end
             if direction.Magnitude > 0.05 then
                 local speed = math.clamp(tonumber(approachSpeed) or 30, 1, 200)
                 local lookAheadTime = IsMobile and 0.55 or 0.4
                 local lookAhead = root.Position + direction.Unit * speed * lookAheadTime
-                local projectedDistance = S.deliveryDistance(root, lookAhead)
+                local projectedOK, projectedDistance = pcall(S.deliveryDistance, root, lookAhead)
                 -- A small tolerance avoids missing the zone because of frame
                 -- steps, touch joystick sampling and streamed hitbox boundaries.
-                if projectedDistance <= 1.25 then
-                    S.deliveryStatus = "V3 APPROACH · SPEED 7"
+                if projectedOK and type(projectedDistance) == "number" and projectedDistance <= 1.25 then
+                    S.deliveryActiveSpeed = 7
+                    S.deliveryStatus = string.format("V3 APPROACH · %.1f STUDS · SPEED 7", currentDistance)
                     return 7
                 end
             end
@@ -8001,19 +8055,19 @@ do
         end
 
         if currentDistance <= DELIVERY_TIER_0_DISTANCE then
-            S.deliveryStatus = "V1 · SPEED 4"
-            return DELIVERY_TIER_0_SPEED
+            S.deliveryActiveSpeed = DELIVERY_TIER_0_SPEED
         elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
-            S.deliveryStatus = "V1 · SPEED 12"
-            return DELIVERY_TIER_1_SPEED
+            S.deliveryActiveSpeed = DELIVERY_TIER_1_SPEED
         elseif currentDistance <= DELIVERY_TIER_2_DISTANCE then
-            S.deliveryStatus = "V1 · SPEED 34"
-            return DELIVERY_TIER_2_SPEED
+            S.deliveryActiveSpeed = DELIVERY_TIER_2_SPEED
         elseif currentDistance <= DELIVERY_TIER_3_DISTANCE then
-            S.deliveryStatus = "V1 · SPEED 37"
-            return DELIVERY_TIER_3_SPEED
+            S.deliveryActiveSpeed = DELIVERY_TIER_3_SPEED
         end
-        S.deliveryStatus = string.format("V1 READY · %.1f STUDS", currentDistance)
+        if S.deliveryActiveSpeed then
+            S.deliveryStatus = string.format("V1 ACTIVE · %.1f STUDS · SPEED %d", currentDistance, S.deliveryActiveSpeed)
+            return S.deliveryActiveSpeed
+        end
+        S.deliveryStatus = string.format("V1 READY · %.1f STUDS · OVER 20", currentDistance)
         return nil
     end
 
@@ -8077,13 +8131,32 @@ do
         end
         S.clearForce()
         local target = math.clamp(tonumber(speed) or 16, 1, 200)
-        if math.abs((tonumber(hum.WalkSpeed) or 16) - target) > 0.1 then
-            hum.WalkSpeed = target
+        local current = tonumber(hum.WalkSpeed) or 16
+        if math.abs(current - target) > 0.05 then
+            pcall(function() hum.WalkSpeed = target end)
         end
         S.lastAppliedWalkSpeed = target
         S.root, S.mode = root, mode or "Walk"
-        FUNHUBFx.potionSpeedActive = mode == "Delivery" or mode == "PotionNormal"
-            or mode == "PotionCarry" or mode == "PotionCloak"
+        S.deliveryActiveSpeed = mode == "Delivery" and target or S.deliveryActiveSpeed
+        FUNHUBFx.potionSpeedActive = mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak"
+    end
+
+    -- The game may rewrite Humanoid.WalkSpeed after a character/property update.
+    -- Reassert only while Anti Delivery owns movement, once per simulation step;
+    -- this does not alter MoveDirection or the mobile joystick.
+    function S.enforceDeliverySpeed()
+        if S.stopped or S.mode ~= "Delivery" or not S.deliveryActiveSpeed then return end
+        local char = player.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and root and hum.Health > 0 and not root.Anchored) then return end
+        local target = math.clamp(tonumber(S.deliveryActiveSpeed) or 16, 1, 200)
+        if math.abs((tonumber(hum.WalkSpeed) or 16) - target) > 0.05 then
+            pcall(function() hum.WalkSpeed = target end)
+        end
+        S.walkHumanoid = hum
+        S.lastAppliedWalkSpeed = target
+        S.root = root
     end
     function S.release()
         S.restoreWalkSpeed()
@@ -8118,13 +8191,34 @@ do
     end
     function S.isCarryingForDelivery(char)
         if isStealBoostLive() then return true end
-        -- Some mobile sessions expose only the active StealingIndex rather than
-        -- the boolean Stealing attribute. Treat a non-empty index as carry state.
+        -- Read player/character attributes and ValueObjects. Mobile clients can
+        -- replicate these in a slightly different order during a grab, so the
+        -- detector treats a non-empty StealingIndex as authoritative too.
+        local function active(value)
+            if value == true then return true end
+            if type(value) == "number" then return value ~= 0 end
+            if type(value) == "string" then
+                local key = value:lower():match("^%s*(.-)%s*$")
+                return key ~= "" and key ~= "false" and key ~= "0" and key ~= "nil" and key ~= "none" and key ~= "off"
+            end
+            return false
+        end
         for _, object in ipairs({ player, char }) do
             if object then
-                local ok, index = pcall(function() return object:GetAttribute("StealingIndex") end)
-                if ok and index ~= nil and tostring(index) ~= "" and tostring(index) ~= "false" and tostring(index) ~= "0" then
-                    return true
+                for _, attributeName in ipairs({ "Stealing", "IsStealing", "Carrying", "IsCarrying",
+                    "CarryingBrainrot", "IsCarryingBrainrot", "HoldingBrainrot", "HasStolenItem" }) do
+                    local ok, value = pcall(object.GetAttribute, object, attributeName)
+                    if ok and active(value) then return true end
+                end
+                local okIndex, index = pcall(object.GetAttribute, object, "StealingIndex")
+                if okIndex and active(index) then return true end
+                for _, markerName in ipairs({ "Stealing", "IsStealing", "Carrying", "IsCarrying", "StealingIndex" }) do
+                    local marker = object:FindFirstChild(markerName)
+                    if marker then
+                        if marker:IsA("BoolValue") and marker.Value then return true end
+                        if (marker:IsA("StringValue") or marker:IsA("IntValue") or marker:IsA("NumberValue"))
+                            and active(marker.Value) then return true end
+                    end
                 end
             end
         end
@@ -8143,10 +8237,10 @@ do
             end
         end
 
-        -- Anti Delivery versions are independent of potionState's background
-        -- observer. They remain active whenever a Giant is carried and the UI
-        -- toggle is enabled, including touch clients with missing bool aliases.
-        if root and carryState and giant and FUNHUBFx.getSetting("antiDeliveryFailed", false) == true then
+        -- Anti Delivery is a carry-state safety profile. Do not require the
+        -- player's avatar to be enlarged: on mobile, stealing a large item does
+        -- not always resize the character or set the Giant Potion attribute.
+        if root and carryState and FUNHUBFx.getSetting("antiDeliveryFailed", false) == true then
             local moveDir = S.moveDirection(hum)
             local approachSpeed
             if FUNHUBFx.potionSpeed and giant then
@@ -8162,9 +8256,11 @@ do
             local deliverySpeed = S.deliverySpeed(root, moveDir, approachSpeed)
             if deliverySpeed then return deliverySpeed, "Delivery" end
         elseif FUNHUBFx.getSetting("antiDeliveryFailed", false) ~= true then
+            S.deliveryActiveSpeed, S.deliveryDistanceValue = nil, nil
             S.deliveryStatus = "OFF"
-        elseif not carryState or not giant then
-            S.deliveryStatus = "WAITING FOR GIANT CARRY"
+        elseif not carryState then
+            S.deliveryActiveSpeed, S.deliveryDistanceValue = nil, nil
+            S.deliveryStatus = "WAITING FOR CARRY · STEALING STATE NOT DETECTED"
         end
 
         -- Selected Potion Speed has priority over Carpet Speed. Previously an
@@ -8314,9 +8410,18 @@ do
             return
         end
 
-        if mode == "Delivery" or mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak" then
-            -- Potion and Anti Delivery share one persistent horizontal Plane actuator.
-            -- Keep it alive between Heartbeat selection ticks; release() destroys it.
+        if mode == "Delivery" then
+            -- Anti Delivery is a native WalkSpeed profile. Roblox's own touch
+            -- joystick remains in charge of direction, so no executor-side
+            -- thumbstick vector or Plane actuator can freeze mobile movement.
+            S.potionProfileSpeed, S.potionProfileMode = nil, nil
+            S.applyHumanoidSpeed(hum, root, speed, "Delivery")
+            return
+        end
+
+        if mode == "PotionNormal" or mode == "PotionCarry" or mode == "PotionCloak" then
+            -- Giant / Carry / Cloak profiles keep their persistent horizontal
+            -- Plane actuator and preserve natural vertical jump/fall velocity.
             S.restoreWalkSpeed()
             S.potionProfileSpeed = math.clamp(tonumber(speed) or 16, 1, 200)
             S.potionProfileMode = mode
@@ -8359,9 +8464,17 @@ do
             end
         end
     end
-    -- Heartbeat selects the active owner/profile. The Plane LinearVelocity
-    -- holds its target continuously, so one PreSimulation refresh is enough.
+    -- Heartbeat selects the active owner/profile. PreSimulation reasserts an
+    -- active Delivery WalkSpeed tier and refreshes the separate potion actuator.
     local function runPotionProfile()
+        if S.mode == "Delivery" then
+            local okDelivery, deliveryErr = pcall(S.enforceDeliverySpeed)
+            if not okDelivery and not S.warnedDelivery then
+                S.warnedDelivery = true
+                warn("[FUNHUB Anti Delivery] " .. tostring(deliveryErr))
+            end
+            return
+        end
         local ok, err = pcall(S.applyPotionProfile)
         if not ok and not S.warnedPotion then
             S.warnedPotion = true
@@ -12076,16 +12189,30 @@ deliveryModeStatusLabel.Size = UDim2.fromScale(1, 1)
 local deliveryRuntimeRow = U.row(deliveryModeWin.card, 24)
 local deliveryRuntimeLabel = U.text("TextLabel", deliveryRuntimeRow, "DELIVERY: WAITING", 9, WB, C.DIM)
 deliveryRuntimeLabel.Size = UDim2.fromScale(1, 1)
+deliveryRuntimeLabel.TextTruncate = Enum.TextTruncate.AtEnd
+local deliveryActualRow = U.row(deliveryModeWin.card, 22)
+local deliveryActualLabel = U.text("TextLabel", deliveryActualRow, "WALK: -- · MOVE: -- · TARGET: --", 9, WB, C.DIM)
+deliveryActualLabel.Size = UDim2.fromScale(1, 1)
+deliveryActualLabel.TextTruncate = Enum.TextTruncate.AtEnd
 R.rows[#R.rows + 1] = function()
     if not deliveryRuntimeLabel.Parent then return end
     local motion = FUNHUBFx.motion
+    local char = player.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local actualWalk = hum and tonumber(hum.WalkSpeed) or 0
+    local velocity = root and root.AssemblyLinearVelocity or Vector3.zero
+    local actualMove = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+    local target = motion and tonumber(motion.deliveryActiveSpeed) or nil
     deliveryRuntimeLabel.Text = "DELIVERY: " .. tostring(motion and motion.deliveryStatus or "WAITING")
+    deliveryActualLabel.Text = string.format("WALK: %.0f · MOVE: %.0f · TARGET: %s",
+        actualWalk, actualMove, target and tostring(math.floor(target + 0.5)) or "--")
 end
 local function refreshDeliveryMode()
     local version = math.clamp(math.floor(tonumber(U.get("antiDeliveryVersion", 1)) or 1), 1, 3)
     local descriptions = {
         [1] = "V1 · Current tiers: 4→4 / 10→12 / 15→34 / 20→37",
-        [2] = "V2 · Tiers: 4→6 / 10→10 / 15→33 / 20→35 while carrying a Giant",
+        [2] = "V2 · Tiers: 4→6 / 10→10 / 15→33 / 20→35 while carrying",
         [3] = "V3 · Onyx style: 7 inside the delivery zone / look-ahead",
     }
     deliveryModeStatusLabel.Text = "ACTIVE VERSION: V" .. tostring(version)
@@ -12921,7 +13048,9 @@ do
         if not mainPotionStatusLabel.Parent then return end
         local motion = FUNHUBFx.motion
         local root = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
-        if motion and motion.potionProfileSpeed then
+        if motion and motion.mode == "Delivery" then
+            mainPotionStatusLabel.Text = tostring(motion.deliveryStatus or "DELIVERY ACTIVE")
+        elseif motion and motion.potionProfileSpeed then
             local velocity = root and root.AssemblyLinearVelocity or Vector3.zero
             local horizontal = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
             mainPotionStatusLabel.Text = string.upper(tostring(motion.mode or "POTION"))
