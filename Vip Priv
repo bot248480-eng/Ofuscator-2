@@ -47,6 +47,35 @@ local function FUNHUB_ALIVE()
     return FUNHUB_ENV.FUNHUB_SemiTP_Gen == FUNHUB_GEN
 end
 
+-- Cooperative tree walk for startup / optional feature scans. It collects only
+-- direct children at a time and yields regularly so large maps and PlayerGui
+-- trees cannot monopolize the first frames after execution.
+local function FHForEachDescendantBatched(root, callback, batchSize, shouldContinue)
+    if not root or type(callback) ~= "function" then return false end
+    batchSize = math.max(40, math.floor(tonumber(batchSize) or 180))
+    local pending = {}
+    local okChildren, firstChildren = pcall(root.GetChildren, root)
+    if not okChildren then return false end
+    for i = 1, #firstChildren do pending[#pending + 1] = firstChildren[i] end
+
+    local cursor, processed = 1, 0
+    while cursor <= #pending do
+        if shouldContinue and not shouldContinue() then return false end
+        local object = pending[cursor]
+        cursor += 1
+        if object and object.Parent then
+            callback(object)
+            local ok, children = pcall(object.GetChildren, object)
+            if ok then
+                for i = 1, #children do pending[#pending + 1] = children[i] end
+            end
+        end
+        processed += 1
+        if processed % batchSize == 0 then task.wait() end
+    end
+    return true
+end
+
 do
     local function neuter(t)
         if type(t) ~= "table" then return end
@@ -579,15 +608,15 @@ local function isEnemyPlot(plot)
     return true
 end
 
-pcall(function()
-    -- The podium highlight is parented below Plots; avoid enumerating the full map at startup.
+task.spawn(function()
+    -- Remove stale highlights from older executions without blocking startup.
     local plotsRoot = Workspace:FindFirstChild("Plots")
     if plotsRoot then
-        for _, d in ipairs(plotsRoot:GetDescendants()) do
+        FHForEachDescendantBatched(plotsRoot, function(d)
             if d:IsA("Highlight") and d.Name == "FUNHUB_SemiTP_Podium_Highlight" then
-                d:Destroy()
+                pcall(function() d:Destroy() end)
             end
-        end
+        end, IsMobile and 140 or 280, FUNHUB_ALIVE)
     end
 end)
 
@@ -651,7 +680,7 @@ local function getTargetPodiumForSlot(slot)
 end
 
 task.spawn(function()
-    while task.wait(0.25) do
+    while task.wait(IsMobile and 0.45 or 0.3) do
         if not FUNHUB_ALIVE() then darkBlueHighlight:Destroy() return end
         local targetPodium = getTargetPodiumForSlot(selectedSlot)
         slotHasTarget = targetPodium ~= nil
@@ -1118,6 +1147,11 @@ function potionState.find(name, char)
         end
     end
     if name == "Giant Potion" then
+        -- Giant Potion normally lives directly in Backpack/Character. Only scan
+        -- nested containers occasionally, instead of traversing them every 0.1s.
+        local now = os.clock()
+        if now - (potionState.lastNestedSearch or 0) < 0.85 then return nil end
+        potionState.lastNestedSearch = now
         for _, container in ipairs(containers) do
             for _, item in ipairs(container:GetDescendants()) do
                 if item:IsA("Tool") then
@@ -1263,7 +1297,7 @@ task.spawn(function()
             potionState.active, potionState.attempt = false, nil
         end
         potionState.updateSpeed(char, hum)
-        task.wait(0.1)
+        task.wait(0.2)
     end
     potionState.stop()
     potionState.busy = false
@@ -2996,7 +3030,11 @@ do
     links[2] = Workspace.DescendantRemoving:Connect(unwatch)
     local plotsRoot = Workspace:FindFirstChild("Plots")
     if plotsRoot then
-        for _, descendant in ipairs(plotsRoot:GetDescendants()) do consider(descendant) end
+        task.spawn(function()
+            FHForEachDescendantBatched(plotsRoot, consider, IsMobile and 160 or 320, function()
+                return S.Alive and FUNHUB_ALIVE()
+            end)
+        end)
     end
 
     function S.Step()
@@ -3062,18 +3100,24 @@ task.spawn(function()
             end
         end
     end
-    pg.DescendantAdded:Connect(function(d)
+    local unlockTextConnections = {}
+    local function watchUnlockText(d)
+        if not (d:IsA("TextLabel") or d:IsA("TextButton")) then return end
+        if unlockTextConnections[d] then return end
+        unlockTextConnections[d] = d:GetPropertyChangedSignal("Text"):Connect(function() checkUnlockText(d) end)
         checkUnlockText(d)
-        if d:IsA("TextLabel") or d:IsA("TextButton") then
-            d:GetPropertyChangedSignal("Text"):Connect(function() checkUnlockText(d) end)
+    end
+    pg.DescendantAdded:Connect(watchUnlockText)
+    pg.DescendantRemoving:Connect(function(d)
+        local connection = unlockTextConnections[d]
+        if connection then
+            pcall(function() connection:Disconnect() end)
+            unlockTextConnections[d] = nil
         end
     end)
-    for _, d in ipairs(pg:GetDescendants()) do
-        checkUnlockText(d)
-        if d:IsA("TextLabel") or d:IsA("TextButton") then
-            d:GetPropertyChangedSignal("Text"):Connect(function() checkUnlockText(d) end)
-        end
-    end
+    task.spawn(function()
+        FHForEachDescendantBatched(pg, watchUnlockText, IsMobile and 150 or 300, FUNHUB_ALIVE)
+    end)
     while FUNHUB_ALIVE() do
         if not FUNHUBFx.getSetting("autoTPOnUnlock", false) then
             task.wait(1)
@@ -5678,7 +5722,7 @@ task.spawn(function()
             SlotDisplay.TextColor3 = was and T.ON_TEXT or Color3.fromRGB(255, 200, 210)
             if slotStroke then slotStroke.Color = was and T.GREEN_STROKE or Color3.fromRGB(220, 80, 110) end
         end
-        task.wait(0.25)
+        task.wait(0.5)
     end
 end)
 
@@ -5800,7 +5844,7 @@ task.spawn(function()
             InfoLabel.Text = last
             InfoLabel.TextColor3 = (last == "empty" or last:find("no enemy")) and T.OFF_TEXT or T.TEXT
         end
-        task.wait(0.25)
+        task.wait(0.5)
     end
 end)
 
@@ -5835,7 +5879,7 @@ do
                 StealBg.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
             end
             TeleportBtn.TextColor3 = (st.locked and not st.friends and not flashing) and Color3.fromRGB(200, 200, 210) or Color3.fromRGB(255, 255, 255)
-            task.wait(0.1)
+            task.wait(0.2)
         end
     end)
 end
@@ -6630,8 +6674,10 @@ FUNHUB.debounce = false
             sc.Parent = bb
         end)
     end
-    for _, d in ipairs(AllowDisallowGui:GetDescendants()) do fitBillboard(d) end
     AllowDisallowGui.DescendantAdded:Connect(fitBillboard)
+    task.spawn(function()
+        FHForEachDescendantBatched(AllowDisallowGui, fitBillboard, IsMobile and 140 or 280, FUNHUB_ALIVE)
+    end)
     local lastF = FUNHUBUI.uiFactor()
     task.spawn(function()
         while FUNHUB_ALIVE() do
@@ -6874,14 +6920,22 @@ end
     end
     task.spawn(function()
         while FUNHUB_ALIVE() do
+            local timerOn, baseOn = FUNHUBFx.timerEsp == true, FUNHUBFx.baseEsp == true
+            if not timerOn and not baseOn then
+                for plot in pairs(boards) do clearBoards(plot) end
+                for plot, box in pairs(boxes) do pcall(function() box:Destroy() end) boxes[plot] = nil end
+                task.wait(IsMobile and 0.75 or 0.5)
+                continue
+            end
             local plots = Workspace:FindFirstChild("Plots")
             local mine = findMyBase()
             local seen = {}
             for _, plot in ipairs(plots and plots:GetChildren() or {}) do
                 local owner = plotOwnerName(plot)
                 local empty = owner == "?" or owner == "Empty Base"
-                local text, col, main = FUNHUBAur.timerState(plot)
-                if FUNHUBFx.timerEsp and text and not empty then
+                local text, col, main
+                if timerOn then text, col, main = FUNHUBAur.timerState(plot) end
+                if timerOn and text and not empty then
                     seen[plot] = true
                     local anchors = FUNHUBFx.timerFloors and floorsOf(plot) or {}
                     if #anchors == 0 then anchors = { main } end
@@ -6927,7 +6981,7 @@ end
             for plot, sb in pairs(boxes) do
                 if not plot.Parent then sb:Destroy() boxes[plot] = nil end
             end
-            task.wait(0.25)
+            task.wait(IsMobile and 0.35 or 0.25)
         end
         for plot in pairs(boards) do clearBoards(plot) end
         for _, sb in pairs(boxes) do sb:Destroy() end
@@ -7361,8 +7415,9 @@ do
     local lastMoveDir = Vector3.zero
     FUNHUBFx.motion = S
     S.deliveryStatus = "OFF"
-    -- Anti Delivery Failed: four own-base perimeter tiers.
-    -- 4 studs -> 6 speed; 10 -> 12; 15 -> 34; 20 -> 37.
+    -- Anti Delivery Failed: own-base perimeter tiers.
+    -- V1: 4 studs -> 4 speed; 10 -> 12; 15 -> 34; 20 -> 37.
+    -- V2: 4 studs -> 6 speed; 10 -> 10; 15 -> 33; 20 -> 35.
     -- Index streamed zones once.
     function S.clearDelivery()
         for _, link in ipairs(S.delivery.links) do
@@ -7376,7 +7431,8 @@ do
     end
 
     local DELIVERY_TIER_0_DISTANCE, DELIVERY_TIER_1_DISTANCE, DELIVERY_TIER_2_DISTANCE, DELIVERY_TIER_3_DISTANCE = 4, 10, 15, 20
-    local DELIVERY_TIER_0_SPEED, DELIVERY_TIER_1_SPEED, DELIVERY_TIER_2_SPEED, DELIVERY_TIER_3_SPEED = 6, 12, 34, 37
+    local DELIVERY_TIER_0_SPEED, DELIVERY_TIER_1_SPEED, DELIVERY_TIER_2_SPEED, DELIVERY_TIER_3_SPEED = 4, 12, 34, 37
+    local DELIVERY_V2_TIER_0_SPEED, DELIVERY_V2_TIER_1_SPEED, DELIVERY_V2_TIER_2_SPEED, DELIVERY_V2_TIER_3_SPEED = 6, 10, 33, 35
 
     local function invalidateDeliveryAncestors(object, plots)
         local ancestor = object and object.Parent
@@ -7547,14 +7603,31 @@ do
     function S.deliverySpeed(root, moveDir, approachSpeed)
         local version = math.floor(tonumber(FUNHUBFx.getSetting("antiDeliveryVersion", 1)) or 1)
         version = math.clamp(version, 1, 3)
-        -- V2 is deliberately constant and does not depend on hitbox streaming
-        -- or perimeter geometry. Eligibility (carrying a Giant) is checked by S.choose.
+        local currentDistance = S.deliveryDistance(root, root.Position)
+
+        -- V2 uses its own distance tiers while carrying a Giant, just like V1,
+        -- but keeps its separately configured speed values. Eligibility is checked by S.choose.
         if version == 2 then
-            S.deliveryStatus = "V2 ACTIVE · SPEED 12"
-            return 12
+            if currentDistance == math.huge then
+                S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
+                return nil
+            elseif currentDistance <= DELIVERY_TIER_0_DISTANCE then
+                S.deliveryStatus = "V2 · SPEED 6"
+                return DELIVERY_V2_TIER_0_SPEED
+            elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
+                S.deliveryStatus = "V2 · SPEED 10"
+                return DELIVERY_V2_TIER_1_SPEED
+            elseif currentDistance <= DELIVERY_TIER_2_DISTANCE then
+                S.deliveryStatus = "V2 · SPEED 33"
+                return DELIVERY_V2_TIER_2_SPEED
+            elseif currentDistance <= DELIVERY_TIER_3_DISTANCE then
+                S.deliveryStatus = "V2 · SPEED 35"
+                return DELIVERY_V2_TIER_3_SPEED
+            end
+            S.deliveryStatus = string.format("V2 READY · %.1f STUDS", currentDistance)
+            return nil
         end
 
-        local currentDistance = S.deliveryDistance(root, root.Position)
         if currentDistance == math.huge then
             S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
             return nil
@@ -7583,7 +7656,7 @@ do
         end
 
         if currentDistance <= DELIVERY_TIER_0_DISTANCE then
-            S.deliveryStatus = "V1 · SPEED 6"
+            S.deliveryStatus = "V1 · SPEED 4"
             return DELIVERY_TIER_0_SPEED
         elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
             S.deliveryStatus = "V1 · SPEED 12"
@@ -7941,8 +8014,8 @@ do
             end
         end
     end
-    -- Heartbeat selects the active owner/profile. Potion speed itself is applied
-    -- in both physics phases, matching the supplied VRX7 standalone controller.
+    -- Heartbeat selects the active owner/profile. The Plane LinearVelocity
+    -- holds its target continuously, so one PreSimulation refresh is enough.
     local function runPotionProfile()
         local ok, err = pcall(S.applyPotionProfile)
         if not ok and not S.warnedPotion then
@@ -7954,9 +8027,11 @@ do
     local preSignal, postSignal
     pcall(function() preSignal = RunService.PreSimulation end)
     pcall(function() postSignal = RunService.PostSimulation end)
-    if preSignal then S.links[#S.links + 1] = preSignal:Connect(runPotionProfile) end
-    if postSignal then S.links[#S.links + 1] = postSignal:Connect(runPotionProfile) end
-    if not preSignal and not postSignal then
+    if preSignal then
+        S.links[#S.links + 1] = preSignal:Connect(runPotionProfile)
+    elseif postSignal then
+        S.links[#S.links + 1] = postSignal:Connect(runPotionProfile)
+    else
         S.links[#S.links + 1] = RunService.Heartbeat:Connect(runPotionProfile)
     end
     S.links[#S.links + 1] = player.CharacterRemoving:Connect(S.release)
@@ -8973,22 +9048,34 @@ function U.backgroundContentParent(frame)
     -- Keep the visual layer out of UIListLayout and move already-created controls into the content layer.
     for _, child in ipairs(frame:GetChildren()) do
         if child ~= record.clip and child ~= content
-            and (child:IsA("GuiObject") or child.ClassName == "UIPadding") then
+            and (child:IsA("GuiObject") or child.ClassName == "UIPadding"
+                or child:IsA("UIListLayout") or child:IsA("UIGridLayout") or child:IsA("UITableLayout") or child:IsA("UIPageLayout")) then
             child.Parent = content
         end
     end
     return content
 end
 
+local backgroundEnsureRevision = 0
 function U.ensureAllBackgrounds()
-    for _, entry in ipairs(R.wins) do
-        local frame = entry and entry.f
-        if frame and frame.Parent and not R.backgroundFrames[frame] then
-            local corner = frame:FindFirstChildOfClass("UICorner")
-            local radius = corner and corner.CornerRadius.Offset or 12
-            U.attachBackground(frame, radius)
+    backgroundEnsureRevision += 1
+    local revision = backgroundEnsureRevision
+    local snapshot = table.clone(R.wins)
+    task.spawn(function()
+        for index, entry in ipairs(snapshot) do
+            if not FUNHUB_ALIVE() or revision ~= backgroundEnsureRevision then return end
+            local frame = entry and entry.f
+            -- Closed sub-windows are prepared the first time they are opened.
+            if frame and frame.Parent and frame.Visible and not R.backgroundFrames[frame] then
+                local corner = frame:FindFirstChildOfClass("UICorner")
+                local radius = corner and corner.CornerRadius.Offset or 12
+                U.attachBackground(frame, radius)
+                U.backgroundContentParent(frame)
+            end
+            if index % 2 == 0 then task.wait() end
         end
-    end
+        if revision == backgroundEnsureRevision and gui and gui.Parent then U.refreshBackgrounds() end
+    end)
 end
 
 function U.setBackground(name)
@@ -9295,16 +9382,39 @@ function U.repaintPaletteObject(object)
     end
 end
 
+local paletteReady = false
+local palettePending = {}
+local paletteFlushQueued = false
+local palettePaintRevision = 0
 function U.repaintPalette()
     if not gui or not gui.Parent then return end
-    for _, object in ipairs(gui:GetDescendants()) do
-        pcall(U.repaintPaletteObject, object)
-    end
+    paletteReady = true
+    palettePaintRevision += 1
+    local revision = palettePaintRevision
+    task.spawn(function()
+        FHForEachDescendantBatched(gui, function(object)
+            if revision == palettePaintRevision then pcall(U.repaintPaletteObject, object) end
+        end, IsMobile and 120 or 240, function()
+            return FUNHUB_ALIVE() and gui and gui.Parent and revision == palettePaintRevision
+        end)
+    end)
 end
 
 gui.DescendantAdded:Connect(function(object)
+    -- During initial UI construction, the final batched repaint covers every
+    -- object. Do not enqueue one task per Instance while the menu is spawning.
+    if not paletteReady then return end
+    palettePending[#palettePending + 1] = object
+    if paletteFlushQueued then return end
+    paletteFlushQueued = true
     task.defer(function()
-        if object.Parent then pcall(U.repaintPaletteObject, object) end
+        paletteFlushQueued = false
+        local batch = palettePending
+        palettePending = {}
+        for index, item in ipairs(batch) do
+            if item.Parent then pcall(U.repaintPaletteObject, item) end
+            if index % 100 == 0 then task.wait() end
+        end
     end)
 end)
 
@@ -9430,10 +9540,21 @@ function U.panel(parent, size, pos, anchor, bgT, radius, key, strokeT)
     local f = new("Frame", { Size = size, Position = pos, AnchorPoint = anchor or Vector2.zero, BackgroundColor3 = C.WIN,
         BackgroundTransparency = bgT or 0, BorderSizePixel = 0, Active = true, ClipsDescendants = true }, parent or root)
     U.skin(U.round(f, radius or 16), "CornerRadius", UDim.new(0, radius or 16), UDim.new(0, radius or 16), UDim.new(0, 12))
-    U.attachBackground(f, radius or 16)
+    -- Background/image/snow layers are attached lazily to avoid building dozens
+    -- of hidden panel effects during the initial script execution.
     U.stroke(f, strokeT or 1.4)
     R.wins[#R.wins + 1] = { f = f, base = bgT or 0,
         minBase = key == "quickPanel" and 0.55 or nil }
+    f:GetPropertyChangedSignal("Visible"):Connect(function()
+        if not f.Visible or not f.Parent or R.backgroundFrames[f] then return end
+        task.defer(function()
+            if not f.Visible or not f.Parent or R.backgroundFrames[f] then return end
+            local corner = f:FindFirstChildOfClass("UICorner")
+            local radius = corner and corner.CornerRadius.Offset or 12
+            U.attachBackground(f, radius)
+            U.backgroundContentParent(f)
+        end)
+    end)
     if f.Parent == root and key then U.registerScale(f, key) R.windowKeys[f] = key end
     if key then U.loadPos(key, f) end
     return f
@@ -9457,6 +9578,12 @@ function U.finishWindows()
 end
 function U.showWindow(f, visible, setting)
     visible = visible == true
+    if visible and U.attachBackground and not R.backgroundFrames[f] then
+        local corner = f:FindFirstChildOfClass("UICorner")
+        local radius = corner and corner.CornerRadius.Offset or 12
+        U.attachBackground(f, radius)
+        U.backgroundContentParent(f)
+    end
     local state = R.windows[f]
     if not state then
         local scale = f:FindFirstChild("FHPanelScale") or new("UIScale", { Name = "FHPanelScale", Scale = 1 }, f)
@@ -11592,8 +11719,8 @@ end
 local function refreshDeliveryMode()
     local version = math.clamp(math.floor(tonumber(U.get("antiDeliveryVersion", 1)) or 1), 1, 3)
     local descriptions = {
-        [1] = "V1 · Current tiers: 4→6 / 10→12 / 15→34 / 20→37",
-        [2] = "V2 · Constant 12 speed while carrying a Giant",
+        [1] = "V1 · Current tiers: 4→4 / 10→12 / 15→34 / 20→37",
+        [2] = "V2 · Tiers: 4→6 / 10→10 / 15→33 / 20→35 while carrying a Giant",
         [3] = "V3 · Onyx style: 7 inside the delivery zone / look-ahead",
     }
     deliveryModeStatusLabel.Text = "ACTIVE VERSION: V" .. tostring(version)
@@ -11604,8 +11731,8 @@ local function setDeliveryVersion(version)
     if F.movementSync then F.movementSync() end
     refreshDeliveryMode()
 end
-U.button(deliveryModeWin.card, "V1 · Current 6 / 12 / 34 / 37 tiers", function() setDeliveryVersion(1) end)
-U.button(deliveryModeWin.card, "V2 · Constant speed 12", function() setDeliveryVersion(2) end)
+U.button(deliveryModeWin.card, "V1 · Current 4 / 12 / 34 / 37 tiers", function() setDeliveryVersion(1) end)
+U.button(deliveryModeWin.card, "V2 · Tiers 6 / 10 / 33 / 35", function() setDeliveryVersion(2) end)
 U.button(deliveryModeWin.card, "V3 · Onyx style speed 7", function() setDeliveryVersion(3) end)
 R.rows[#R.rows + 1] = refreshDeliveryMode
 refreshDeliveryMode()
@@ -12277,7 +12404,11 @@ do
                 end
                 timerIndex.conns[1] = plot.DescendantAdded:Connect(consider)
                 timerIndex.conns[2] = plot.DescendantRemoving:Connect(function(object) timerIndex.objects[object] = nil end)
-                for _, object in ipairs(plot:GetDescendants()) do consider(object) end
+                task.spawn(function()
+                    FHForEachDescendantBatched(plot, consider, IsMobile and 140 or 280, function()
+                        return timerIndex.plot == plot and FUNHUB_ALIVE()
+                    end)
+                end)
             end
         end
         return timerIndex.objects
@@ -16891,7 +17022,7 @@ end
 
 -- Supplied source: deployed mines are ToolsAdds.SubspaceTripmine<username>.
 -- Track new/removing objects; no repeated full-workspace scan while enabled.
-F.tripmines = { active = false, objects = {}, marks = {}, conns = {}, nextScan = 0 }
+F.tripmines = { active = false, objects = {}, marks = {}, conns = {}, nextScan = 0, scanToken = 0, catchupToken = 0 }
 function F.tripmineRoot(object)
     if not object or not object:IsDescendantOf(Workspace) then return nil end
     local candidate, current = nil, object
@@ -16916,6 +17047,8 @@ end
 function F.tripmineStop()
     local state = F.tripmines
     state.active = false
+    state.scanToken = (state.scanToken or 0) + 1
+    state.catchupToken = (state.catchupToken or 0) + 1
     for _, connection in ipairs(state.conns) do connection:Disconnect() end
     table.clear(state.conns)
     for mine in pairs(state.marks) do F.tripmineUnmark(mine) end
@@ -16955,7 +17088,13 @@ function F.tripmineSync()
             F.tripmineUnmark(object)
         end
     end)
-    for _, object in ipairs(Workspace:GetDescendants()) do F.tripmineTrack(object) end
+    state.scanToken = (state.scanToken or 0) + 1
+    local scanToken = state.scanToken
+    task.spawn(function()
+        FHForEachDescendantBatched(Workspace, F.tripmineTrack, IsMobile and 180 or 360, function()
+            return state.active and state.scanToken == scanToken and FUNHUB_ALIVE()
+        end)
+    end)
     return true
 end
 function F.tripmineTick()
@@ -16966,7 +17105,15 @@ function F.tripmineTick()
         -- DescendantAdded is the primary tracker. This low-frequency catch-up only
         -- handles game objects that receive their final name after parenting.
         local folder = Workspace:FindFirstChild("ToolsAdds")
-        for _, object in ipairs(folder and folder:GetDescendants() or {}) do F.tripmineTrack(object) end
+        if folder then
+            state.catchupToken = (state.catchupToken or 0) + 1
+            local token = state.catchupToken
+            task.spawn(function()
+                FHForEachDescendantBatched(folder, F.tripmineTrack, IsMobile and 140 or 280, function()
+                    return state.active and state.catchupToken == token and FUNHUB_ALIVE()
+                end)
+            end)
+        end
     end
     local _, _, me = F.char()
     for mine in pairs(state.objects) do
