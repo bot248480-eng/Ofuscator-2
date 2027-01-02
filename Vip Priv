@@ -14904,7 +14904,7 @@ do
         return changed
     end
 
-    local function vipRefreshSlotQuickButtons()
+    F.vipRefreshSlotQuickButtons = function()
         vipClearSlotQuickCleanups()
         for _, button in ipairs(vipSlotQuickButtons) do pcall(function() button:Destroy() end) end
         table.clear(vipSlotQuickButtons)
@@ -14998,7 +14998,7 @@ do
                 local willAnchor = not (vipSlotQuickLocks[data.id] == true)
                 vipSaveSlotLock(data.id, willAnchor)
                 if willAnchor then vipCancelSlotBinding(data) end
-                vipRefreshSlotQuickButtons()
+                F.vipRefreshSlotQuickButtons()
                 if vipRenderSlotMenu then vipRenderSlotMenu() end
             end)
 
@@ -15011,7 +15011,7 @@ do
                 vipSlotQuickLocks[data.id] = false
                 vipSet("slotQuickState", vipSlotQuickState)
                 vipSet("slotQuickLocks", vipSlotQuickLocks)
-                vipRefreshSlotQuickButtons()
+                F.vipRefreshSlotQuickButtons()
                 if vipRenderSlotMenu then vipRenderSlotMenu() end
             end)
 
@@ -15051,7 +15051,7 @@ do
             local changed = vipScanInventorySlots()
             if changed then
                 vipRenderSlotMenu()
-                vipRefreshSlotQuickButtons()
+                F.vipRefreshSlotQuickButtons()
                 U.notify("VIP Slots", "New inventory tools were added to the list")
             else
                 U.notify("VIP Slots", "Inventory is up to date")
@@ -15140,7 +15140,7 @@ do
                 if pinned then vipSlotQuickLocks[data.id] = false end
                 vipSet("slotQuickState", vipSlotQuickState)
                 vipSet("slotQuickLocks", vipSlotQuickLocks)
-                vipRefreshSlotQuickButtons()
+                F.vipRefreshSlotQuickButtons()
                 vipRenderSlotMenu()
             end)
 
@@ -15194,7 +15194,7 @@ do
                 local willAnchor = not (vipSlotQuickLocks[data.id] == true)
                 vipSaveSlotLock(data.id, willAnchor)
                 if willAnchor then vipCancelSlotBinding(data) end
-                vipRefreshSlotQuickButtons()
+                F.vipRefreshSlotQuickButtons()
                 vipRenderSlotMenu()
             end)
         end
@@ -15203,7 +15203,7 @@ do
     vipScanInventorySlots()
     vipRenderSlotMenu()
 
-    local function vipSetAllSlotsPinned(enabled)
+    F.vipSetAllSlotsPinned = function(enabled)
         local changed = false
         local added = 0
         for _, data in ipairs(VIP_SLOT_DATA) do
@@ -15221,7 +15221,7 @@ do
             end
         end
         if changed then vipSet("slotQuickState", vipSlotQuickState) end
-        vipRefreshSlotQuickButtons()
+        F.vipRefreshSlotQuickButtons()
         vipRenderSlotMenu()
         if enabled and #VIP_SLOT_DATA > VIP_MAX_PINNED_SLOTS then
             U.notify("VIP Slots", "Pinned the first " .. tostring(VIP_MAX_PINNED_SLOTS) .. ". All tools remain available in the menu.")
@@ -15236,51 +15236,51 @@ do
         end
     end
 
-    local slotCard = U.card(pg, "SLOT LOADOUT")
-    U.button(slotCard, "Open Slot Menu", function() U.openPop(vipSlotPopup) end, C.A1, "vip_open_slots")
-    U.button(slotCard, "Scan Inventory / Add Any Tool", function()
+    F.vipSlotCard = U.card(pg, "SLOT LOADOUT")
+    U.button(F.vipSlotCard, "Open Slot Menu", function() U.openPop(vipSlotPopup) end, C.A1, "vip_open_slots")
+    U.button(F.vipSlotCard, "Scan Inventory / Add Any Tool", function()
         local changed = vipScanInventorySlots()
         if changed then
             vipRenderSlotMenu()
-            vipRefreshSlotQuickButtons()
+            F.vipRefreshSlotQuickButtons()
         end
         U.openPop(vipSlotPopup)
         U.notify("VIP Slots", changed and "New tools added to the menu" or "Inventory is up to date")
     end, C.ELEM, "vip_scan_slots")
-    U.button(slotCard, "Show Up To 16 VIP Slot Buttons", function() vipSetAllSlotsPinned(true) end, C.ELEM, "vip_pin_all_slots")
-    U.button(slotCard, "Hide All Unanchored Slot Buttons", function() vipSetAllSlotsPinned(false) end, C.ELEM, "vip_unpin_all_slots")
-    U.toggle(slotCard, "Show Pinned Slot Buttons", {
+    U.button(F.vipSlotCard, "Show Up To 16 VIP Slot Buttons", function() F.vipSetAllSlotsPinned(true) end, C.ELEM, "vip_pin_all_slots")
+    U.button(F.vipSlotCard, "Hide All Unanchored Slot Buttons", function() F.vipSetAllSlotsPinned(false) end, C.ELEM, "vip_unpin_all_slots")
+    U.toggle(F.vipSlotCard, "Show Pinned Slot Buttons", {
         get = function() return U.get("vip_slotQuickVisible", true) end,
-        set = function(v) U.set("vip_slotQuickVisible", v); vipRefreshSlotQuickButtons() end,
+        set = function(v) U.set("vip_slotQuickVisible", v); F.vipRefreshSlotQuickButtons() end,
     })
-    U.toggle(slotCard, "Lock All Slot Editing", {
+    U.toggle(F.vipSlotCard, "Lock All Slot Editing", {
         get = function() return U.get("vip_slotQuickLocked", false) end,
         set = function(v)
             U.set("vip_slotQuickLocked", v)
             if v then vipCancelAnySlotBinding() end
-            vipRefreshSlotQuickButtons()
+            F.vipRefreshSlotQuickButtons()
             if vipRenderSlotMenu then vipRenderSlotMenu() end
         end,
     })
-    U.button(slotCard, "Reset Unanchored Slot Positions", function()
+    U.button(F.vipSlotCard, "Reset Unanchored Slot Positions", function()
         for _, data in ipairs(VIP_SLOT_DATA) do
             if vipSlotQuickLocks[data.id] ~= true then vipSlotQuickPositions[data.id] = nil end
         end
         vipSet("slotQuickPositions", vipSlotQuickPositions)
-        vipRefreshSlotQuickButtons()
+        F.vipRefreshSlotQuickButtons()
     end, C.ELEM)
-    U.button(slotCard, "Reset Unanchored Slot Sizes", function()
+    U.button(F.vipSlotCard, "Reset Unanchored Slot Sizes", function()
         for _, data in ipairs(VIP_SLOT_DATA) do
             if vipSlotQuickLocks[data.id] ~= true then vipSlotQuickSizes[data.id] = nil end
         end
         vipSet("slotQuickSizes", vipSlotQuickSizes)
-        vipRefreshSlotQuickButtons()
+        F.vipRefreshSlotQuickButtons()
     end, C.ELEM)
-    U.toggle(slotCard, "Show Move / Resize / Anchor Circles", {
+    U.toggle(F.vipSlotCard, "Show Move / Resize / Anchor Circles", {
         get = function() return U.get("vip_slotQuickHandles", true) end,
-        set = function(v) U.set("vip_slotQuickHandles", v); vipRefreshSlotQuickButtons() end,
+        set = function(v) U.set("vip_slotQuickHandles", v); F.vipRefreshSlotQuickButtons() end,
     })
-    vipRefreshSlotQuickButtons()
+    F.vipRefreshSlotQuickButtons()
 
     -- Keep late VIP controls in their own closure to stay below Luau local-register limits.
     ;(function()
@@ -15299,7 +15299,7 @@ do
             local changed = vipScanInventorySlots()
             if changed then
                 if vipRenderSlotMenu then vipRenderSlotMenu() end
-                vipRefreshSlotQuickButtons()
+                F.vipRefreshSlotQuickButtons()
             end
         end)
     end
@@ -15501,7 +15501,7 @@ do
         U.set("vip_slotQuickLocked", false)
         vipSlotLauncher.Visible = true
         vipSlotLauncher.Position = UDim2.fromScale(0.5, 0.78)
-        vipRefreshSlotQuickButtons()
+        F.vipRefreshSlotQuickButtons()
         if vipRenderSlotMenu then vipRenderSlotMenu() end
         vipRefreshActionButtons()
         U.notify("VIP Extras", "VIP settings restored")
