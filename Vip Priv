@@ -101,10 +101,7 @@ local Players = game:GetService("Players")
 local Workspace = game:GetService("Workspace")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
--- CoreGui is not required for the hub UI. Some mobile executors restrict it,
--- so never let a CoreGui lookup abort startup.
-local CoreGui
-pcall(function() CoreGui = game:GetService("CoreGui") end)
+local CoreGui = game:GetService("CoreGui")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -151,22 +148,16 @@ local function connectPointerMoved(pointer, callback)
     end)
 end
 
--- PlayerGui is the render target for the hub on mobile. Do not permanently
--- cache CoreGui when PlayerGui is still being created: that leaves secondary
--- windows mounted in an invisible container even after PlayerGui appears.
+-- PlayerGui is the most reliable ScreenGui host on iOS/mobile clients.
+-- A successful Folder-parent test against CoreGui does not guarantee that an
+-- injected ScreenGui will actually render there on every mobile executor.
 local playerGui = player:FindFirstChildOfClass("PlayerGui")
-if not playerGui then
-    playerGui = player:WaitForChild("PlayerGui")
-end
-local safeGuiTarget = playerGui
+    or player:WaitForChild("PlayerGui", 10)
+-- Mobile executors can return a valid gethui/CoreGui parent that is not
+-- actually rendered over the game. Keep every ScreenGui under PlayerGui.
+local safeGuiTarget = playerGui or CoreGui
 
 local function getGuiParent()
-    -- Refresh the target in case Roblox recreated PlayerGui after a respawn.
-    local current = player:FindFirstChildOfClass("PlayerGui")
-    if current then
-        playerGui = current
-        safeGuiTarget = current
-    end
     return playerGui or safeGuiTarget
 end
 
@@ -7425,8 +7416,7 @@ do
     FUNHUBFx.motion = S
     S.deliveryStatus = "OFF"
     -- Anti Delivery Failed: four own-base perimeter tiers.
-    -- V1: 4 studs -> 4 speed; 10 -> 12; 15 -> 34; 20 -> 37.
-    -- V2: 4 studs -> 6 speed; 10 -> 10; 15 -> 33; 20 -> 35.
+    -- 4 studs -> 6 speed; 10 -> 12; 15 -> 34; 20 -> 37.
     -- Index streamed zones once.
     function S.clearDelivery()
         for _, link in ipairs(S.delivery.links) do
@@ -7440,8 +7430,7 @@ do
     end
 
     local DELIVERY_TIER_0_DISTANCE, DELIVERY_TIER_1_DISTANCE, DELIVERY_TIER_2_DISTANCE, DELIVERY_TIER_3_DISTANCE = 4, 10, 15, 20
-    local DELIVERY_TIER_0_SPEED, DELIVERY_TIER_1_SPEED, DELIVERY_TIER_2_SPEED, DELIVERY_TIER_3_SPEED = 4, 12, 34, 37
-    local DELIVERY_V2_TIER_0_SPEED, DELIVERY_V2_TIER_1_SPEED, DELIVERY_V2_TIER_2_SPEED, DELIVERY_V2_TIER_3_SPEED = 6, 10, 33, 35
+    local DELIVERY_TIER_0_SPEED, DELIVERY_TIER_1_SPEED, DELIVERY_TIER_2_SPEED, DELIVERY_TIER_3_SPEED = 6, 12, 34, 37
 
     local function invalidateDeliveryAncestors(object, plots)
         local ancestor = object and object.Parent
@@ -7612,39 +7601,16 @@ do
     function S.deliverySpeed(root, moveDir, approachSpeed)
         local version = math.floor(tonumber(FUNHUBFx.getSetting("antiDeliveryVersion", 1)) or 1)
         version = math.clamp(version, 1, 3)
-        if not (root and root.Parent) then
-            S.deliveryStatus = "WAITING FOR CHARACTER"
-            return nil
+        -- V2 is deliberately constant and does not depend on hitbox streaming
+        -- or perimeter geometry. Eligibility (carrying a Giant) is checked by S.choose.
+        if version == 2 then
+            S.deliveryStatus = "V2 ACTIVE · SPEED 12"
+            return 12
         end
 
-        -- V1 and V2 use the cached geometry of the player's own DeliveryHitbox.
-        -- Protect streamed-part and respawn races so a missing frame cannot stop
-        -- the shared movement controller or any other hub mechanism.
-        local distanceOK, currentDistance = pcall(S.deliveryDistance, root, root.Position)
-        if not distanceOK or type(currentDistance) ~= "number" then
-            S.deliveryStatus = "WAITING FOR DELIVERY DATA"
-            return nil
-        end
+        local currentDistance = S.deliveryDistance(root, root.Position)
         if currentDistance == math.huge then
             S.deliveryStatus = "OWN DELIVERY ZONE NOT FOUND"
-            return nil
-        end
-
-        if version == 2 then
-            if currentDistance <= DELIVERY_TIER_0_DISTANCE then
-                S.deliveryStatus = "V2 · SPEED 6"
-                return DELIVERY_V2_TIER_0_SPEED
-            elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
-                S.deliveryStatus = "V2 · SPEED 10"
-                return DELIVERY_V2_TIER_1_SPEED
-            elseif currentDistance <= DELIVERY_TIER_2_DISTANCE then
-                S.deliveryStatus = "V2 · SPEED 33"
-                return DELIVERY_V2_TIER_2_SPEED
-            elseif currentDistance <= DELIVERY_TIER_3_DISTANCE then
-                S.deliveryStatus = "V2 · SPEED 35"
-                return DELIVERY_V2_TIER_3_SPEED
-            end
-            S.deliveryStatus = string.format("V2 READY · %.1f STUDS", currentDistance)
             return nil
         end
 
@@ -7671,7 +7637,7 @@ do
         end
 
         if currentDistance <= DELIVERY_TIER_0_DISTANCE then
-            S.deliveryStatus = "V1 · SPEED 4"
+            S.deliveryStatus = "V1 · SPEED 6"
             return DELIVERY_TIER_0_SPEED
         elseif currentDistance <= DELIVERY_TIER_1_DISTANCE then
             S.deliveryStatus = "V1 · SPEED 12"
@@ -9240,15 +9206,7 @@ local gui = new("ScreenGui", { Name = HttpService:GenerateGUID(false), ResetOnSp
 local guiParent = getGuiParent()
 local parentOK = pcall(function() gui.Parent = guiParent end)
 if not parentOK or not gui.Parent then
-    local refreshedPlayerGui = player:FindFirstChildOfClass("PlayerGui")
-    if refreshedPlayerGui then
-        playerGui = refreshedPlayerGui
-        safeGuiTarget = refreshedPlayerGui
-        pcall(function() gui.Parent = refreshedPlayerGui end)
-    end
-end
-if not gui.Parent then
-    error("Unable to mount the main hub ScreenGui in PlayerGui", 0)
+    pcall(function() gui.Parent = playerGui or safeGuiTarget end)
 end
 pcall(function() gui.Enabled = true end)
 local root = new("Frame", { Name = "Root", BackgroundTransparency = 1, Size = UDim2.fromOffset(1745, 960) }, gui)
@@ -11742,8 +11700,8 @@ end
 local function refreshDeliveryMode()
     local version = math.clamp(math.floor(tonumber(U.get("antiDeliveryVersion", 1)) or 1), 1, 3)
     local descriptions = {
-        [1] = "V1 · Current tiers: 4→4 / 10→12 / 15→34 / 20→37",
-        [2] = "V2 · Tiers: 4→6 / 10→10 / 15→33 / 20→35 while carrying a Giant",
+        [1] = "V1 · Current tiers: 4→6 / 10→12 / 15→34 / 20→37",
+        [2] = "V2 · Constant 12 speed while carrying a Giant",
         [3] = "V3 · Onyx style: 7 inside the delivery zone / look-ahead",
     }
     deliveryModeStatusLabel.Text = "ACTIVE VERSION: V" .. tostring(version)
@@ -11754,8 +11712,8 @@ local function setDeliveryVersion(version)
     if F.movementSync then F.movementSync() end
     refreshDeliveryMode()
 end
-U.button(deliveryModeWin.card, "V1 · Current 4 / 12 / 34 / 37 tiers", function() setDeliveryVersion(1) end)
-U.button(deliveryModeWin.card, "V2 · Tiers 6 / 10 / 33 / 35", function() setDeliveryVersion(2) end)
+U.button(deliveryModeWin.card, "V1 · Current 6 / 12 / 34 / 37 tiers", function() setDeliveryVersion(1) end)
+U.button(deliveryModeWin.card, "V2 · Constant speed 12", function() setDeliveryVersion(2) end)
 U.button(deliveryModeWin.card, "V3 · Onyx style speed 7", function() setDeliveryVersion(3) end)
 R.rows[#R.rows + 1] = refreshDeliveryMode
 refreshDeliveryMode()
